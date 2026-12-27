@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -125,13 +126,20 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	ipMultiToolTriggered := false
 	tlsManyUAsTriggered := false
 	pageReaderAttackTriggered := false
+	credNewIPActive := false
 	var observedUAFamCount int
+	var observedCredIPCount int
 	if !rc.IsStatic {
 		ingNowNano := rc.RequestArrivedAt.UnixNano()
 		clientIP := s.clientIPForContext(rc)
 		ipHash := ""
 		if clientIP != "" {
 			ipHash = s.HashIPForDecision(clientIP)
+		}
+		if rc.CredentialHash != "" && clientIP != "" && s.credentialIPs != nil {
+			if exactIPHash := s.hashExactIPForCredential(clientIP); exactIPHash != "" {
+				credNewIPActive, observedCredIPCount = s.credentialIPs.Preview(rc.CredentialHash, exactIPHash, ingNowNano)
+			}
 		}
 		if uaFamBit != 0 && ipHash != "" && s.ipUAFamilies != nil {
 			tot, nonBrowser := s.ipUAFamilies.Record(ipHash, uaFamBit, ingNowNano)
@@ -166,6 +174,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	rc.UAFamilyCount = observedUAFamCount
+	rc.CredentialIPCount = observedCredIPCount
+	rc.CredentialNewIPFlagged = credNewIPActive
 	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
 	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
 	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
@@ -483,6 +493,18 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if rc.DeclaredAssessment {
 		s.logTelemetry(rc, "artex_assessment_announced")
 	}
+}
+
+func (s *Server) hashExactIPForCredential(rawIP string) string {
+	trimmed := strings.TrimSpace(rawIP)
+	if trimmed == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return ""
+	}
+	return s.hmacTag("cred:ip", addr.Unmap().String())[:24]
 }
 
 func (s *Server) redisKey(suffix string) string {

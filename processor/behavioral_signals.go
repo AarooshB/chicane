@@ -34,6 +34,8 @@ const (
 	mediumSignalTLSManyUAs
 	mediumSignalPageReaderPlusAttack
 	mediumSignalLinkFollowedNoReferer
+	mediumSignalCorrectedRetry
+	mediumSignalCredentialNewIP
 	numMediumSignals
 )
 
@@ -58,19 +60,26 @@ const (
 	siteWalkWindowSec = 10.0
 	siteWalkMaxSlots  = 24
 
-	writeReadbackWindowSec  = 2.0
-	writeReadbackThreshold  = 2
-	writeReadbackMaxSlots   = 16
-	specThenAPIWindowSec    = 120.0
-	apiDiscoveryWindowSec   = 300.0
-	linkFollowMinSec        = 2.0
-	linkFollowMaxSec        = 60.0
-	linkFollowThreshold     = 3
-	linkFollowMaxSlots      = 24
-	maxSiteLinkGraphEntries = 4096
-	maxUAFamilyTrackerCap   = 4096
-	maxPageReaderCap        = 4096
-	maxPhantomHitCounterCap = 8192
+	writeReadbackWindowSec    = 2.0
+	writeReadbackThreshold    = 2
+	writeReadbackMaxSlots     = 16
+	correctedRetryWindowSec   = 120.0
+	correctedRetryMaxSlots    = 16
+	specThenAPIWindowSec      = 120.0
+	apiDiscoveryWindowSec     = 300.0
+	linkFollowMinSec          = 2.0
+	linkFollowMaxSec          = 60.0
+	linkFollowThreshold       = 3
+	linkFollowMaxSlots        = 24
+	maxSiteLinkGraphEntries   = 4096
+	maxUAFamilyTrackerCap     = 4096
+	maxPageReaderCap          = 4096
+	maxCredentialIPTrackerCap = 4096
+	credentialIPMaxTracked    = 16
+	credentialBaselineMaxIPs  = 5
+	credentialBaselineMinHits = 2
+	credentialIPTTL           = 24 * time.Hour
+	maxPhantomHitCounterCap   = 8192
 
 	routeSizeBaselineCap      = 256
 	routeSizeMinBaselineBytes = 256
@@ -145,6 +154,15 @@ type writeReadbackSlot struct {
 	pathHash uint64
 }
 
+type correctedRetrySlot struct {
+	createdAt  float64
+	firstErrAt float64
+	routeHash  uint64
+	inputHash  uint64
+	method     string
+	statusCode int
+}
+
 type linkPageSlot struct {
 	ts       float64
 	pathHash uint64
@@ -213,7 +231,9 @@ func isScriptedWalkUA(ua string) bool {
 			return true
 		}
 	}
-	return containsProductToken(trimmed, "headlesschrome") || strings.Contains(trimmed, "powershell/")
+	return containsProductToken(trimmed, "headlesschrome") ||
+		containsProductToken(trimmed, "playwright") ||
+		strings.Contains(trimmed, "powershell/")
 }
 
 // isAdvisoryOnly reports whether a medium signal is strictly advisory telemetry (exposed via logs,
@@ -256,6 +276,10 @@ func (m mediumSignal) String() string {
 		return "page_reader_plus_attack"
 	case mediumSignalLinkFollowedNoReferer:
 		return "link_followed_no_referer"
+	case mediumSignalCorrectedRetry:
+		return "corrected_retry"
+	case mediumSignalCredentialNewIP:
+		return "credential_new_ip"
 	default:
 		return "unknown"
 	}
@@ -788,6 +812,11 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	isSpecOrDiscoveryGet := (!rc.IsStatic || isSourceMapSpec) && rc.Method == http.MethodGet && statusCode > 0 && statusCode < 500
 	isFollowupAPICall := !rc.IsStatic && statusCode > 0 && statusCode < 500 && isAPIRoutePath(rc.Path) && !isAPISpecPath(rc.Path)
 	isSpecCandidate := isSpecOrDiscoveryGet || isFollowupAPICall
+	isCorrectedRetryCandidate := !rc.IsStatic &&
+		rc.Method != http.MethodOptions && rc.Method != http.MethodHead &&
+		(isCorrectedRetryErrorStatus(rc.Path, rc.IsProtected, rc.EntityRoute != nil, statusCode) ||
+			(statusCode >= 200 && statusCode < 300))
+	isCredConfirmCandidate := !rc.IsStatic && rc.CredentialHash != "" && statusCode >= 200 && statusCode < 300 && s.credentialIPs != nil
 	exactPathHash := hashExactPath(rc.Path)
 	hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	hostHash := hashExactPath(hostKey)
@@ -817,13 +846,25 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		pathHash = hashNormalizedNumericPath(rc.Path)
 	}
 
-	if !toolScript && pathHash == 0 && !isWriteReadbackCandidate && !isSpecCandidate {
+	if !toolScript && pathHash == 0 && !isWriteReadbackCandidate && !isSpecCandidate && !isCorrectedRetryCandidate && !isCredConfirmCandidate {
 		return
 	}
 
 	if isDynamicGetOK && rc.ResponseContentLength > 0 && s.routeSizeBaselines != nil {
 		suspectClient := rc.StaticCount == 0 && !rc.FormRendered && (rc.Actor.Class != ActorHuman || rc.HeadlessClientHints || isScriptedWalkCandidate)
 		sizeSpike, sizeSpikeBase = s.routeSizeBaselines.observe(hashHostScopedPath(hostKey, rc.Path), rc.ResponseContentLength, suspectClient)
+	}
+
+	credNewIPConfirmed := false
+	if isCredConfirmCandidate {
+		if exactIPHash := s.hashExactIPForCredential(s.clientIPForContext(rc)); exactIPHash != "" {
+			justTrig, activeForIP, credCnt := s.credentialIPs.ObserveConfirmed(rc.CredentialHash, exactIPHash, now.UnixNano())
+			rc.CredentialIPCount = credCnt
+			rc.CredentialNewIPFlagged = activeForIP
+			if justTrig {
+				credNewIPConfirmed = true
+			}
+		}
 	}
 
 	var (
@@ -835,6 +876,14 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	// Sample response timestamp under the shard lock for monotonic ordering against ingress sightings.
 	if lockNow := float64(time.Now().UnixNano()) / 1e9; lockNow > nowSec {
 		nowSec = lockNow
+	}
+	if credNewIPConfirmed {
+		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
+			triggeredSignals = append(triggeredSignals, mediumSignalCredentialNewIP.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
 	}
 	if toolScript {
 		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalToolReadScripts, nowSec); first {
@@ -926,6 +975,37 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 			}
 		}
 	}
+	correctedRetry := false
+	if isCorrectedRetryCandidate && rc.Telemetry.StaticCount == 0 && !rc.Telemetry.FormRendered {
+		reqArrivedSec := nowSec
+		if !rc.RequestArrivedAt.IsZero() {
+			reqArrivedSec = float64(rc.RequestArrivedAt.UnixNano()) / 1e9
+		}
+		// Normalize rc.Path directly (rather than method-dependent route templates) so method fixes
+		// such as GET /api/items/42 (405) -> POST /api/items/42 (200) share one route key even when
+		// only POST is registered as a protected/entity route template.
+		corrRouteHash := hashCorrectedRetryRoute(hostKey, rc.Path)
+		corrInputHash := hashCorrectedRetryInput(rc.Method, rc.Path, rc.RawPath, rc.RawBody)
+		if rc.Telemetry.recordCorrectedRetry(
+			nowSec,
+			reqArrivedSec,
+			rc.Method,
+			statusCode,
+			rc.Path,
+			rc.IsProtected,
+			rc.EntityRoute != nil,
+			corrRouteHash,
+			corrInputHash,
+		) {
+			correctedRetry = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalCorrectedRetry, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalCorrectedRetry.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
 	linkNoRef := false
 	if isDynamicGetOK || isBrowserNavGetOK {
 		// Learn site navigation edges only from verified browser sessions (static subresources or
@@ -987,9 +1067,21 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 				slog.Int("http.status", statusCode),
 				slog.Int64("http.response_bytes", rc.ResponseContentLength),
 			)
+		} else if sigName == mediumSignalCorrectedRetry.String() {
+			s.logTelemetry(
+				rc,
+				"corrected_retry_detected",
+				slog.Int("http.status", statusCode),
+			)
+		} else if sigName == mediumSignalCredentialNewIP.String() {
+			s.logTelemetry(
+				rc,
+				"credential_new_ip_detected",
+				slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
+			)
 		}
 	}
-	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike || writeReadback || specThenAPI || linkNoRef {
+	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike || writeReadback || specThenAPI || correctedRetry || credNewIPConfirmed || linkNoRef {
 		if severalJustFired {
 			s.incSeveralSignsAlert()
 			s.logTelemetry(

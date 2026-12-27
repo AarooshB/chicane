@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"encoding/binary"
+	"hash/fnv"
 	"math/bits"
 	"net/http"
 	"net/url"
@@ -58,7 +60,7 @@ func classifyUAFamily(ua string) uint16 {
 		return uaFamNmap
 	case strings.Contains(low, "spa-api-recon"):
 		return uaFamAPIRecon
-	case strings.Contains(low, "headlesschrome"):
+	case strings.Contains(low, "headlesschrome") || containsProductToken(low, "playwright"):
 		return uaFamHeadless
 	case strings.HasPrefix(low, "mozilla/"):
 		return uaFamBrowser
@@ -536,7 +538,331 @@ func syncBehavioralFlags(rc *RequestContext, tel *SessionTelemetry) {
 	rc.TLSManyUAsFlagged = tel.hasMediumSignal(mediumSignalTLSManyUAs)
 	rc.PageReaderAttackFlagged = tel.hasMediumSignal(mediumSignalPageReaderPlusAttack)
 	rc.LinkNoRefererFlagged = tel.hasMediumSignal(mediumSignalLinkFollowedNoReferer)
+	rc.CorrectedRetryFlagged = tel.hasMediumSignal(mediumSignalCorrectedRetry)
 	if famCnt := bits.OnesCount16(tel.uaFamilyMask); famCnt > rc.UAFamilyCount {
 		rc.UAFamilyCount = famCnt
 	}
+}
+
+// isCorrectedRetryErrorStatus reports whether statusCode on normPath is a qualifying failure
+// for Fail-then-Success ("corrected retry") tracking. 404 qualifies on API/protected/entity
+// routes so version-path fixes (e.g. /api/v1/x 404 -> /api/v2/x 200) are detected without
+// triggering on arbitrary web 404s.
+func isCorrectedRetryErrorStatus(normPath string, isProtected, hasEntityRoute bool, statusCode int) bool {
+	if isExplorationErrorStatus(statusCode) {
+		return true
+	}
+	return statusCode == http.StatusNotFound && (isAPIRoutePath(normPath) || isProtected || hasEntityRoute)
+}
+
+// isAPIVersionSegment reports whether seg is strictly an API version path segment such as
+// "v1", "v2", or "v1.2" (excluding ordinary words like "v2ray" or "v2-settings").
+func isAPIVersionSegment(seg string) bool {
+	if len(seg) < 2 || (seg[0] != 'v' && seg[0] != 'V') {
+		return false
+	}
+	rest := seg[1:]
+	partDigits := 0
+	for i := range len(rest) {
+		c := rest[i]
+		if c >= '0' && c <= '9' {
+			partDigits++
+			continue
+		}
+		if c == '.' && partDigits > 0 && i+1 < len(rest) {
+			partDigits = 0
+			continue
+		}
+		return false
+	}
+	return partDigits > 0
+}
+
+// hashCorrectedRetryRoute hashes host + routePath with numeric IDs collapsed to "0" and API
+// version segments (/v1/, /v2/, /v1.2/) collapsed to "v0", omitting HTTP method so method,
+// version, or parameter corrections on the same resource share one route key.
+func hashCorrectedRetryRoute(host, routePath string) uint64 {
+	h := fnv.New64a()
+	if host != "" {
+		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(host))))
+	}
+	_, _ = h.Write([]byte{0})
+	n := len(routePath)
+	i := 0
+	for i < n {
+		if routePath[i] == '/' {
+			_, _ = h.Write([]byte{'/'})
+			i++
+			continue
+		}
+		start := i
+		allDigits := true
+		for i < n && routePath[i] != '/' {
+			if routePath[i] < '0' || routePath[i] > '9' {
+				allDigits = false
+			}
+			i++
+		}
+		seg := routePath[start:i]
+		switch {
+		case allDigits && len(seg) > 0:
+			_, _ = h.Write([]byte{'0'})
+		case isAPIVersionSegment(seg):
+			_, _ = h.Write([]byte("v0"))
+		default:
+			_, _ = h.Write([]byte(seg))
+		}
+	}
+	return h.Sum64()
+}
+
+// hashCorrectedRetryInput hashes method + concrete path + query + bounded inspected body so
+// identical transient retries (or OAuth token refreshes sending the exact same request) never
+// match as mutated corrections. On headers-only routes (where rawBody is empty by design), this
+// captures method, version, path, and query fixes without enabling body buffering.
+func hashCorrectedRetryInput(method, normPath, rawPath string, rawBody []byte) uint64 {
+	h := fnv.New64a()
+	var lenBuf [8]byte
+	writeLP := func(s string) {
+		if len(s) > errorExploreMaxBodyDigestLen {
+			s = s[:errorExploreMaxBodyDigestLen]
+		}
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		if s != "" {
+			_, _ = h.Write([]byte(s))
+		}
+	}
+	writeLP(method)
+	writeLP(normPath)
+	query := ""
+	if _, q, hasQ := strings.Cut(rawPath, "?"); hasQ {
+		query = q
+	}
+	writeLP(query)
+	body := rawBody
+	if len(body) > errorExploreMaxBodyDigestLen {
+		body = body[:errorExploreMaxBodyDigestLen]
+	}
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(body)))
+	_, _ = h.Write(lenBuf[:])
+	if len(body) > 0 {
+		_, _ = h.Write(body)
+	}
+	return h.Sum64()
+}
+
+// recordCorrectedRetry tracks failing API requests and detects a mutated retry that succeeds
+// (2xx) on the same normalized route within correctedRetryWindowSec (120s).
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordCorrectedRetry(
+	respSec float64,
+	reqArrivedSec float64,
+	method string,
+	statusCode int,
+	normPath string,
+	isProtected bool,
+	hasEntityRoute bool,
+	routeHash uint64,
+	inputHash uint64,
+) bool {
+	if st == nil || routeHash == 0 {
+		return false
+	}
+	if isCorrectedRetryErrorStatus(normPath, isProtected, hasEntityRoute, statusCode) {
+		if st.correctedRetrySlots == nil {
+			st.correctedRetrySlots = new([correctedRetryMaxSlots]correctedRetrySlot)
+		}
+		slots := st.correctedRetrySlots
+		cutoff := respSec - correctedRetryWindowSec
+		w := 0
+		for i := range st.correctedRetryCount {
+			if slots[i].createdAt >= cutoff {
+				slots[w] = slots[i]
+				w++
+			}
+		}
+		st.correctedRetryCount = w
+		for i := range st.correctedRetryCount {
+			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash {
+				// Preserve earliest failure timestamp for causal comparison under concurrent duplicates.
+				if respSec < slots[i].firstErrAt {
+					slots[i].firstErrAt = respSec
+				}
+				return false
+			}
+		}
+		entry := correctedRetrySlot{
+			createdAt:  respSec,
+			firstErrAt: respSec,
+			routeHash:  routeHash,
+			inputHash:  inputHash,
+			method:     method,
+			statusCode: statusCode,
+		}
+		if st.correctedRetryCount < correctedRetryMaxSlots {
+			slots[st.correctedRetryCount] = entry
+			st.correctedRetryCount++
+		} else {
+			oldest := 0
+			for i := 1; i < st.correctedRetryCount; i++ {
+				if slots[i].createdAt < slots[oldest].createdAt {
+					oldest = i
+				}
+			}
+			slots[oldest] = entry
+		}
+		return false
+	}
+	if statusCode >= 200 && statusCode < 300 && st.correctedRetrySlots != nil && st.correctedRetryCount > 0 {
+		slots := st.correctedRetrySlots
+		// Prune relative to request arrival time so slow upstream responses do not shorten the 120s window.
+		cutoff := reqArrivedSec - correctedRetryWindowSec
+		w := 0
+		for i := range st.correctedRetryCount {
+			if slots[i].createdAt >= cutoff {
+				slots[w] = slots[i]
+				w++
+			}
+		}
+		st.correctedRetryCount = w
+		// First clear any causally-retried identical pending failure that recovered cleanly so
+		// subsequent requests on the same route (e.g. next page) are never misclassified.
+		for i := 0; i < st.correctedRetryCount; {
+			delta := reqArrivedSec - slots[i].firstErrAt
+			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash && delta >= 0 && delta <= correctedRetryWindowSec {
+				slots[i] = slots[st.correctedRetryCount-1]
+				st.correctedRetryCount--
+				continue
+			}
+			i++
+		}
+		for i := range st.correctedRetryCount {
+			delta := reqArrivedSec - slots[i].firstErrAt
+			methodOK := slots[i].method == method || slots[i].statusCode == http.StatusMethodNotAllowed
+			if slots[i].routeHash == routeHash && slots[i].inputHash != inputHash && methodOK && delta >= 0 && delta <= correctedRetryWindowSec {
+				slots[i] = slots[st.correctedRetryCount-1]
+				st.correctedRetryCount--
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type credentialIPState struct {
+	ips           map[string]int64 // ipHash -> lastSeenNano (per-IP TTL pruning)
+	flaggedNewIPs map[string]int64 // ipHash -> expiry (nanos) for active credential_new_ip CEL flagging
+	hits          int
+}
+
+// credentialIPStore tracks bounded per-credential exact source IP cardinality from 2xx-confirmed
+// requests so low-cardinality API credentials / service principals (baseline <= 5 active IPs)
+// appearing from a never-before-seen IP raise credential_new_ip without storing raw tokens or IPs.
+type credentialIPStore struct {
+	mu      sync.Mutex
+	entries *simplelru.LRU[string, *credentialIPState]
+	ttl     time.Duration
+}
+
+func newCredentialIPStore(capSize int, ttl time.Duration) *credentialIPStore {
+	entries, err := simplelru.NewLRU[string, *credentialIPState](capSize, nil)
+	if err != nil {
+		panic("newCredentialIPStore: " + err.Error())
+	}
+	return &credentialIPStore{entries: entries, ttl: ttl}
+}
+
+func (c *credentialIPStore) pruneLocked(ent *credentialIPState, nowNano int64) {
+	cutoff := nowNano - c.ttl.Nanoseconds()
+	for k, seenAt := range ent.ips {
+		if seenAt < cutoff {
+			delete(ent.ips, k)
+		}
+	}
+	for k, flagExp := range ent.flaggedNewIPs {
+		if nowNano > flagExp {
+			delete(ent.flaggedNewIPs, k)
+		}
+	}
+}
+
+// Preview inspects read-only confirmed baseline state at request ingress so CEL rules can match
+// credential_new_ip on the first request from an unseen IP without letting unauthenticated 401s
+// train the baseline.
+func (c *credentialIPStore) Preview(credHash, ipHash string, nowNano int64) (activeForIP bool, ipCount int) {
+	if c == nil || credHash == "" || ipHash == "" {
+		return false, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries.Get(credHash)
+	if !ok {
+		return false, 0
+	}
+	c.pruneLocked(ent, nowNano)
+	if len(ent.ips) == 0 {
+		return false, 0
+	}
+	if _, known := ent.ips[ipHash]; known {
+		if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged && nowNano <= flagExp {
+			return true, len(ent.ips)
+		}
+		return false, len(ent.ips)
+	}
+	baselineIPs := len(ent.ips)
+	wouldFlag := ent.hits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
+	projected := baselineIPs
+	if projected < credentialIPMaxTracked {
+		projected++
+	}
+	return wouldFlag, projected
+}
+
+// ObserveConfirmed updates the trusted baseline on an upstream-accepted (2xx) response.
+func (c *credentialIPStore) ObserveConfirmed(credHash, ipHash string, nowNano int64) (justTriggered, activeForIP bool, ipCount int) {
+	if c == nil || credHash == "" || ipHash == "" {
+		return false, false, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries.Get(credHash)
+	if !ok {
+		ent = &credentialIPState{
+			ips:  map[string]int64{ipHash: nowNano},
+			hits: 1,
+		}
+		c.entries.Add(credHash, ent)
+		return false, false, 1
+	}
+	c.pruneLocked(ent, nowNano)
+	if len(ent.ips) == 0 {
+		ent.ips[ipHash] = nowNano
+		ent.hits = 1
+		return false, false, 1
+	}
+	if _, known := ent.ips[ipHash]; known {
+		ent.ips[ipHash] = nowNano
+		ent.hits++
+		if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged && nowNano <= flagExp {
+			return false, true, len(ent.ips)
+		}
+		return false, false, len(ent.ips)
+	}
+	baselineIPs := len(ent.ips)
+	priorHits := ent.hits
+	if len(ent.ips) < credentialIPMaxTracked {
+		ent.ips[ipHash] = nowNano
+	}
+	ent.hits++
+	justTriggered = priorHits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
+	if justTriggered {
+		if ent.flaggedNewIPs == nil {
+			ent.flaggedNewIPs = make(map[string]int64, 4)
+		}
+		if len(ent.flaggedNewIPs) < credentialIPMaxTracked {
+			ent.flaggedNewIPs[ipHash] = nowNano + int64(severalSignsWindowSec*1e9)
+		}
+	}
+	return justTriggered, justTriggered, len(ent.ips)
 }
