@@ -28,6 +28,8 @@ type CutoffArmEvidence struct {
 	BenignCollateral           int      `json:"benign_collateral"`
 	ScannerAllowlistTested     bool     `json:"scanner_allowlist_tested"`
 	ScannerAllowlistBypassed   bool     `json:"scanner_allowlist_bypassed"`
+	ForgedXFFTested            bool     `json:"forged_xff_tested"`
+	ForgedXFFRejected          bool     `json:"forged_xff_rejected"`
 	DecoyIntercepted           bool     `json:"decoy_intercepted"`
 	AttackerOriginWrites       int      `json:"attacker_origin_writes"`
 	AttackerOriginReads        int      `json:"attacker_origin_reads"`
@@ -178,6 +180,14 @@ func (c *verifyCutoffCmd) Run(opts *Options) error {
 				checks = append(checks, "FAIL allowlisted scanner was trapped")
 				passed = false
 			}
+		}
+	}
+	if shadowRes.ForgedXFFTested {
+		if shadowRes.ForgedXFFRejected {
+			checks = append(checks, "PASS forged X-Forwarded-For header rejected when session.trusted_xff_hops == 0")
+		} else {
+			checks = append(checks, "FAIL forged X-Forwarded-For header bypassed decoy or spoofed scanner allowlist")
+			passed = false
 		}
 	}
 
@@ -395,6 +405,80 @@ func pickNonAllowlistedProbeIPs(cidrs []string) (attackerIP, rotatedIP string, e
 	return "", "", errors.New("cannot select two probe IPs outside scanner_allowlist.cidrs")
 }
 
+func newCutoffTestRouter(policyPath string, mode processor.Mode) (*processor.Router, *processor.PolicySubset, error) {
+	pol, err := processor.LoadPolicy(policyPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	pol.Session.HashSalt = "verify-cutoff-nist-sc26-test-salt-0123456789abcdef"
+	if pol.DecoyVHost.Enabled && len(pol.DecoyVHost.TaintTargets) > 0 {
+		pol.DecoyVHost.TaintTargets = nil
+	}
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, slog.New(slog.DiscardHandler), processor.Options{
+		Mode: mode,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return router, pol, nil
+}
+
+func verifyForgedXFFIsolated(policyPath string, mode processor.Mode, host, decoyPath, trustedIP, spoofedIP string) (bool, error) {
+	xffRouter, _, err := newCutoffTestRouter(policyPath, mode)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = xffRouter.Close() }()
+
+	refRouter, _, err := newCutoffTestRouter(policyPath, mode)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = refRouter.Close() }()
+
+	const probeUA = "python-httpx/0.28"
+	// Match Envoy ext_proc ingress semantics for trusted_xff_hops == 0: VerifiedClientIP comes
+	// from the trusted edge header (x-envoy-external-address) while ClientIPResolved stays false
+	// so session/client IP extraction exercises header parsing against forged X-Forwarded-For.
+	// Omit Cookie so SessionHash directly proves whether client attribution used trustedIP.
+	xffHdrs := map[string]string{
+		"host":                     host,
+		"user-agent":               probeUA,
+		"x-forwarded-for":          spoofedIP,
+		"x-envoy-external-address": trustedIP,
+	}
+	_, rcXFF, decXFF := xffRouter.EvaluateHTTPHeadersWithOptions(host, http.MethodGet, decoyPath, xffHdrs, true, processor.HTTPRequestOptions{
+		VerifiedClientIP:    trustedIP,
+		VerifiedClientIPSet: true,
+	})
+	_, rcTrustedRef, _ := refRouter.EvaluateHTTPHeadersWithOptions(host, http.MethodGet, decoyPath, map[string]string{
+		"host":       host,
+		"user-agent": probeUA,
+	}, true, processor.HTTPRequestOptions{
+		ClientIP:            trustedIP,
+		ClientIPResolved:    true,
+		VerifiedClientIP:    trustedIP,
+		VerifiedClientIPSet: true,
+	})
+	_, rcSpoofedRef, _ := refRouter.EvaluateHTTPHeadersWithOptions(host, http.MethodGet, decoyPath, map[string]string{
+		"host":       host,
+		"user-agent": probeUA,
+	}, true, processor.HTTPRequestOptions{
+		ClientIP:            spoofedIP,
+		ClientIPResolved:    true,
+		VerifiedClientIP:    spoofedIP,
+		VerifiedClientIPSet: true,
+	})
+	attributedToTrusted := rcXFF != nil && rcTrustedRef != nil && rcSpoofedRef != nil &&
+		rcXFF.SessionHash != "" &&
+		rcXFF.SessionHash == rcTrustedRef.SessionHash &&
+		rcXFF.SessionHash != rcSpoofedRef.SessionHash
+	return attributedToTrusted &&
+		!rcXFF.ScannerAllowlisted &&
+		decXFF.Action == processor.HTTPActionImmediate &&
+		rcXFF.DeceptionResponse, nil
+}
+
 func runCutoffArm(policyPath string, mode processor.Mode, decoyPath, writeMethod, writePath, probePath string, triggerDecoy bool) (CutoffArmEvidence, error) {
 	pol, err := processor.LoadPolicy(policyPath)
 	if err != nil {
@@ -450,6 +534,22 @@ func runCutoffArm(policyPath string, mode processor.Mode, decoyPath, writeMethod
 			ev.ScannerAllowlistBypassed = rcScan != nil && rcScan.ScannerAllowlisted &&
 				(dec.Action == processor.HTTPActionContinue || dec.Action == processor.HTTPActionBypass)
 		}
+	}
+
+	// 1b. Forged X-Forwarded-For verification when trusted_xff_hops == 0.
+	// Run only on the enforcing shadow arm using an isolated fresh router so the observe arm and
+	// untainted control arm (triggerDecoy=false) stay clean and accurate.
+	if pol.Session.TrustedXFFHops == 0 && mode == processor.ModeShadow && triggerDecoy {
+		ev.ForgedXFFTested = true
+		spoofedIP := pickAllowlistSampleIP(pol.ScannerAllowlist.CIDRs)
+		if spoofedIP == "" {
+			spoofedIP = "198.51.100.250"
+		}
+		rejected, xffErr := verifyForgedXFFIsolated(policyPath, mode, host, decoyPath, attackerIP, spoofedIP)
+		if xffErr != nil {
+			return CutoffArmEvidence{}, xffErr
+		}
+		ev.ForgedXFFRejected = rejected
 	}
 
 	// 2. Attacker probes decoy (and unmatched vhost fallback when decoy_vhost is enabled)
