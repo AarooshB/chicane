@@ -39,6 +39,7 @@ var (
 		"deception_headers":    {},
 		"decoy_vhost":          {},
 		"phantom_origin":       {},
+		"object_enumeration":   {},
 		"max_url_length":       {},
 	}
 	allowedPackTopKeys = map[string]struct{}{
@@ -214,6 +215,15 @@ var (
 		"rate_limit_status":         {},
 		"retry_after_seconds":       {},
 		"rate_limit_after_requests": {},
+	}
+	allowedObjectEnumerationKeys = map[string]struct{}{
+		"enabled":          {},
+		"action":           {},
+		"min_distinct_ids": {},
+		"window_seconds":   {},
+		"ttl_seconds":      {},
+		"path_prefixes":    {},
+		"exempt_prefixes":  {},
 	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
@@ -927,6 +937,46 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					}
 					if ttlVal < minDecoyVHostTaintTTL || ttlVal > maxDecoyVHostTaintTTL {
 						return fmt.Errorf("site policy phantom_origin.ttl_seconds %d must be between %d and %d (omit to use default %d)", ttlVal, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL, defaultDecoyVHostTaintTTL)
+					}
+				}
+			}
+		}
+		if rawOE, ok := top["object_enumeration"]; ok {
+			if string(bytes.TrimSpace(rawOE)) == "null" {
+				return errors.New("site policy object_enumeration must be an object, not null")
+			}
+			oeFields, err := validateExactKeys(rawOE, allowedObjectEnumerationKeys, "site policy object_enumeration")
+			if err != nil {
+				return err
+			}
+			for k, v := range oeFields {
+				if strings.TrimSpace(string(v)) == "null" {
+					return fmt.Errorf("site policy object_enumeration.%s must not be null", k)
+				}
+				switch k {
+				case "min_distinct_ids":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minObjectEnumMinIDs || intVal > maxObjectEnumMinIDs {
+						return fmt.Errorf("site policy object_enumeration.min_distinct_ids %d must be between %d and %d (omit to use default %d)", intVal, minObjectEnumMinIDs, maxObjectEnumMinIDs, defaultObjectEnumMinIDs)
+					}
+				case "window_seconds":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minObjectEnumWindowSec || intVal > maxObjectEnumWindowSec {
+						return fmt.Errorf("site policy object_enumeration.window_seconds %d must be between %d and %d (omit to use default %d)", intVal, minObjectEnumWindowSec, maxObjectEnumWindowSec, defaultObjectEnumWindow)
+					}
+				case "ttl_seconds":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minDecoyVHostTaintTTL || intVal > maxDecoyVHostTaintTTL {
+						return fmt.Errorf("site policy object_enumeration.ttl_seconds %d must be between %d and %d (omit to use default %d)", intVal, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL, defaultObjectEnumTTLSec)
 					}
 				}
 			}
