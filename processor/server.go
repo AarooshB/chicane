@@ -582,7 +582,7 @@ type Server struct {
 	shadowWriteSeq               atomic.Uint64
 	instanceNonce                string
 	stagedWrites                 []*stagedEntry
-	voidedSessions               *ttlCache[string, struct{}]
+	voidedSessions               *ttlCache[string, int64]
 	redisPrefix                  string
 	canaryByPath                 map[string]int
 	canaryByLowerPath            map[string]int
@@ -782,7 +782,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
 		stagedWrites:                make([]*stagedEntry, 0, 64),
 		instanceNonce:               rand.Text(),
-		voidedSessions:              mustNewTTLCache[string, struct{}](maxShadowedSessions, shadowTTL),
+		voidedSessions:              mustNewTTLCache[string, int64](maxShadowedSessions, maxDecisionTTL),
 		canaryByPath:                map[string]int{},
 		canaryByLowerPath:           map[string]int{},
 		decoyIndexByID:              map[string]int{},
@@ -1728,6 +1728,7 @@ func (s *Server) indexPolicy() {
 					cfg:           eCfg,
 					pwCfg:         &pwCopy,
 				})
+				s.metrics.initOriginMutationPreventedRoute(norm)
 				if s.pol.Session.CDNFormProof.Enabled {
 					s.metrics.initCDNFormProofRoute(method, norm)
 				}
@@ -1735,6 +1736,7 @@ func (s *Server) indexPolicy() {
 			continue
 		}
 		s.protectedWrites[key] = pwCfg
+		s.metrics.initOriginMutationPreventedRoute(norm)
 		if s.pol.Session.CDNFormProof.Enabled {
 			s.metrics.initCDNFormProofRoute(method, norm)
 		}

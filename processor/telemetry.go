@@ -298,6 +298,9 @@ func (s *Server) incShadowWrite() {
 // ruleID names the rule or check, e.g. "watermark_collision"; when it is empty, reason does.
 func (s *Server) blockDecision(rc *RequestContext, ruleID, reason string) Decision {
 	ruleID = cmp.Or(ruleID, reason)
+	if rc != nil {
+		rc.BlockRouted = true
+	}
 	s.stats.BlockedResponses.Add(1)
 	s.metrics.incAction("block", "enforced")
 
@@ -326,6 +329,40 @@ func (s *Server) blockDecision(rc *RequestContext, ruleID, reason string) Decisi
 			map[string]string{"cache-control": "no-store"},
 			debugHdrs,
 		),
+	}
+}
+
+// recordRequestDisposition records the terminal request disposition at most once per RequestContext
+// and increments extproc_origin_mutations_prevented_total when a configured protected write is
+// contained before reaching upstream.
+func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
+	if s == nil || s.metrics == nil || rc == nil || rc.dispositionRecorded {
+		return
+	}
+	rc.dispositionRecorded = true
+	if !immediate {
+		s.metrics.incDisposition("origin_pass")
+		return
+	}
+	switch {
+	case rc.BlockRouted:
+		s.metrics.incDisposition("contained_block")
+	case rc.PhantomRouted:
+		s.metrics.incDisposition("contained_phantom")
+	case rc.ShadowRouted:
+		s.metrics.incDisposition("contained_shadow")
+	case rc.DeceptionResponse:
+		s.metrics.incDisposition("contained_decoy")
+	default:
+		s.metrics.incDisposition("contained_reject")
+	}
+	// On graphql_mutations_only routes, IsProtected is provisional until the buffered body is
+	// evaluated and positively classified as a GraphQL mutation; avoid counting header-phase
+	// blocks on queries or unparsed bodies as prevented mutations.
+	confirmedMutation := rc.IsProtected && rc.ProtectedRoute != "" &&
+		(!rc.GraphQLMutationsOnly || (rc.BodyEvaluated && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlMutation))
+	if confirmedMutation {
+		s.metrics.incOriginMutationPrevented(rc.ProtectedRoute)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -104,7 +105,7 @@ func (s *Server) stageWriteIfActive(sessionHash string, path string) bool {
 	defer s.mu.Unlock()
 	if sessionHash != "" {
 		if s.voidedSessions != nil {
-			if _, voided := s.voidedSessions.Peek(sessionHash); voided {
+			if expNano, voided := s.voidedSessions.Peek(sessionHash); voided && time.Now().UnixNano() < expNano {
 				return false
 			}
 		}
@@ -113,6 +114,21 @@ func (s *Server) stageWriteIfActive(sessionHash string, path string) bool {
 		}
 	}
 	s.appendStagedWriteLocked(sessionHash, path)
+	return true
+}
+
+func (s *Server) isVoidedSession(sessionHash string) bool {
+	if sessionHash == "" || s.voidedSessions == nil {
+		return false
+	}
+	expNano, ok := s.voidedSessions.Peek(sessionHash)
+	if !ok {
+		return false
+	}
+	if time.Now().UnixNano() >= expNano {
+		s.voidedSessions.Remove(sessionHash)
+		return false
+	}
 	return true
 }
 
@@ -133,10 +149,24 @@ func (s *Server) appendStagedWriteLocked(sessionHash string, path string) {
 }
 
 func (s *Server) voidSession(sessionHash string, reason string) int {
+	return s.voidSessionWithTTL(sessionHash, reason, shadowTTL)
+}
+
+func (s *Server) voidSessionWithTTL(sessionHash string, reason string, ttl time.Duration) int {
+	if ttl <= 0 {
+		ttl = shadowTTL
+	}
+	if ttl > maxDecisionTTL {
+		ttl = maxDecisionTTL
+	}
+	expNano := time.Now().Add(ttl).UnixNano()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sessionHash != "" && s.voidedSessions != nil {
-		s.voidedSessions.Add(sessionHash, struct{}{})
+		if prev, ok := s.voidedSessions.Peek(sessionHash); ok && prev > expNano {
+			expNano = prev
+		}
+		s.voidedSessions.Add(sessionHash, expNano)
 	}
 	n := 0
 	for _, st := range s.stagedWrites {

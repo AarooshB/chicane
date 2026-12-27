@@ -78,10 +78,11 @@ func (b *HourlyBudget) Refund() {
 }
 
 type queuedClusterSnapshot struct {
-	snap         ClusterSnapshot
-	token        uint64
-	bucketKey    string
-	advisoryOnly bool // review only, never shadow or void
+	snap           ClusterSnapshot
+	token          uint64
+	bucketKey      string
+	credentialHash string // internal-only HMAC pseudonym; never serialized into ClusterSnapshot sent to external evaluators
+	advisoryOnly   bool   // review only, never shadow or void
 }
 
 // AsyncDecisionStage submits elevated non-human sessions asynchronously to an AsyncEvaluator
@@ -422,9 +423,10 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 		s.pendingItems.Add(1)
 		select {
 		case s.ch <- queuedClusterSnapshot{
-			token:        tok,
-			bucketKey:    bucketKey,
-			advisoryOnly: advisoryOnly,
+			token:          tok,
+			bucketKey:      bucketKey,
+			credentialHash: rc.CredentialHash,
+			advisoryOnly:   advisoryOnly,
 			snap: ClusterSnapshot{
 				Trajectory:                rc.Trajectory,
 				ClusterKey:                rc.SessionHash,
@@ -728,22 +730,65 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 		case s.srv.mode.keepsFromOrigin():
 			enforced = true
 			s.srv.incAsyncEvalEnforced()
-			s.srv.markShadowed(snap.ClusterKey)
-			s.srv.PublishDecision(ActiveDecision{
-				Scope:     ScopeSession,
-				Value:     snap.ClusterKey,
-				Action:    ActionShadow,
-				ActorType: actorClassFromArchetype(verdict.Archetype),
-				Reason:    "async_evaluator_confirmed",
-				Source:    "async_evaluator:" + verdict.Source,
-			})
-			voided := s.srv.voidSession(snap.ClusterKey, "async_evaluator:"+verdict.Source)
+			actorType := actorClassFromArchetype(verdict.Archetype)
+			source := "async_evaluator:" + verdict.Source
+			enforcedAction := ActionShadow
+			phantomAuto := s.srv.pol.PhantomOrigin.Enabled && s.srv.pol.PhantomOrigin.AutoOnAsyncEnforce
+			var voided int
+			// Require a cookie-bound session before promoting either ScopeSession or ScopeCredential
+			// to ActionPhantom so shared NAT IP+UA cookieless traffic can never quarantine a peer's
+			// credential or cut off unrelated NAT users on read routes.
+			if phantomAuto && snap.SessionCookieBound && snap.ClusterKey != "" {
+				enforcedAction = ActionPhantom
+				now := time.Now()
+				ttl := s.srv.pol.PhantomOrigin.effectiveTTL()
+				expUnix := now.Add(ttl).Unix()
+				if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
+					expUnix++
+				}
+				// Install the local settlement guard with the exact phantom TTL BEFORE any Valkey
+				// round-trip in PublishPreservingPhantom so concurrent writes cannot race past
+				// settlement during a cold/stale cache lookup, and short TTLs are honored.
+				voided = s.srv.voidSessionWithTTL(snap.ClusterKey, source, ttl)
+				_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+					Scope:     ScopeSession,
+					Value:     snap.ClusterKey,
+					Action:    ActionPhantom,
+					ActorType: actorType,
+					Reason:    "async_evaluator_confirmed",
+					Source:    source,
+					ExpiresAt: expUnix,
+				}, now)
+				if item.credentialHash != "" {
+					_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+						Scope:     ScopeCredential,
+						Value:     item.credentialHash,
+						Action:    ActionPhantom,
+						ActorType: actorType,
+						Reason:    "async_evaluator_confirmed",
+						Source:    source,
+						ExpiresAt: expUnix,
+					}, now)
+				}
+			} else {
+				s.srv.markShadowed(snap.ClusterKey)
+				voided = s.srv.voidSession(snap.ClusterKey, source)
+				s.srv.PublishDecision(ActiveDecision{
+					Scope:     ScopeSession,
+					Value:     snap.ClusterKey,
+					Action:    ActionShadow,
+					ActorType: actorType,
+					Reason:    "async_evaluator_confirmed",
+					Source:    source,
+				})
+			}
 			s.srv.addPatientZeroVoided(voided)
 			if s.srv.logger != nil {
 				s.srv.logger.Info(
 					"defense telemetry",
 					slog.String("event", "async_evaluator_confirmed"),
 					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
+					slog.String("defense.action", string(enforcedAction)),
 					slog.String("policy", s.srv.pol.Name),
 					slog.String("session_hash", snap.ClusterKey),
 					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
