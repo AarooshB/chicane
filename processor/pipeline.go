@@ -149,6 +149,7 @@ type RequestContext struct {
 	SamplePaths                 []string
 	StaticCount                 int
 	DynamicCount                int
+	SessionSawWrite             bool
 	FormRendered                bool
 	FormExpiresAt               time.Time
 	CDNProofChecked             bool
