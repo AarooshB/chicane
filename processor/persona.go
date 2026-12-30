@@ -35,6 +35,8 @@ var (
 	personaLatestUnixPlaceholder   = []byte("{{persona_latest_unix}}")
 	personaNowPlaceholder          = []byte("{{persona_now_rfc3339}}")
 	personaRequestIDPlaceholder    = []byte("{{persona_request_id}}")
+	personaUptimeSecPlaceholder    = []byte("{{persona_uptime_sec}}")
+	personaReqCountPlaceholder     = []byte("{{persona_req_count}}")
 	gitIndexV2Placeholder          = []byte("{{git_index_v2}}")
 	gitLooseObjectPlaceholder      = []byte("{{git_loose_object}}")
 )
@@ -55,6 +57,8 @@ type decoyPersona struct {
 	LatestUnix      string
 	NowRFC3339      string
 	RequestID       string
+	UptimeSec       string
+	ReqCount        string
 }
 
 func extractPersonaDomain(hosts []string) string {
@@ -170,6 +174,19 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 	initialDays := 14 + (parseHex16(parentTag[48:52]) % 32)
 	latestTS := weekAnchor.Add(-(time.Duration(latestHours)*time.Hour + time.Duration(latestMins)*time.Minute)).Unix()
 	initialTS := weekAnchor.Add(-time.Duration(initialDays) * 24 * time.Hour).Unix()
+	// Derive uptime and request count from a stable, replica-independent persona lifecycle
+	// (28-42 day rolling cycle) rather than weekly Git rotation or per-Server local counters so
+	// scrapes stay continuous across Mondays and monotonic across replica switches/restarts.
+	cycleLen := int64(28*86400) + (int64(parseHex16(tag[12:16]))*(14*86400))/(1<<16)
+	phase := int64(parseHex16(tag[16:20]))*60 + int64(parseHex16(tag[20:24])%60)
+	rawMod := (nowUTC.Unix() + phase) % cycleLen
+	if rawMod < 0 {
+		rawMod += cycleLen
+	}
+	uptimeSec := rawMod + 60
+	ratePerSec := int64(2 + (parseHex16(tag[24:28]) % 15))
+	subSecReqs := (int64(nowUTC.Nanosecond()) * ratePerSec) / int64(time.Second)
+	reqCount := uptimeSec*ratePerSec + subSecReqs
 	p := decoyPersona{
 		CommitSHA:       commitTag[:40],
 		ParentCommitSHA: parentTag[:40],
@@ -183,6 +200,8 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 		LatestUnix:      strconv.FormatInt(latestTS, 10),
 		NowRFC3339:      nowUTC.Format(time.RFC3339),
 		RequestID:       reqID,
+		UptimeSec:       strconv.FormatInt(uptimeSec, 10),
+		ReqCount:        strconv.FormatInt(reqCount, 10),
 	}
 	if s != nil && s.gitObjectPrefixDecoyIdx >= 0 {
 		smapDomain := s.sourceMapCanaryDomain()
@@ -283,6 +302,8 @@ func expandPersonaBytes(raw []byte, p decoyPersona) []byte {
 	out = bytes.ReplaceAll(out, personaLatestUnixPlaceholder, []byte(p.LatestUnix))
 	out = bytes.ReplaceAll(out, personaNowPlaceholder, []byte(p.NowRFC3339))
 	out = bytes.ReplaceAll(out, personaRequestIDPlaceholder, []byte(p.RequestID))
+	out = bytes.ReplaceAll(out, personaUptimeSecPlaceholder, []byte(p.UptimeSec))
+	out = bytes.ReplaceAll(out, personaReqCountPlaceholder, []byte(p.ReqCount))
 	return out
 }
 
@@ -303,6 +324,8 @@ func expandPersonaString(raw string, p decoyPersona) string {
 		"{{persona_latest_unix}}", p.LatestUnix,
 		"{{persona_now_rfc3339}}", p.NowRFC3339,
 		"{{persona_request_id}}", p.RequestID,
+		"{{persona_uptime_sec}}", p.UptimeSec,
+		"{{persona_req_count}}", p.ReqCount,
 	)
 	return r.Replace(raw)
 }

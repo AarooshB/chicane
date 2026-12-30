@@ -100,7 +100,13 @@ type RequestContext struct {
 	SSRFScanTruncated           bool
 	SSRFReason                  string
 	SSRFTarget                  string
+	ssrfRawTarget               string // untruncated normalized target host for dedup before 96-char log truncation
 	SSRFCampaign                string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
+	SSRFSurface                 string // detection surface ("body", "query", or "header")
+	ssrfHeaderDeferred          bool   // true when header/query OOB scan awaits KYA body verification
+	ssrfHeaderRecorded          bool   // true once header/query OOB telemetry/taint has been emitted
+	ssrfBodyDetected            bool   // true when body inspection recorded or upgraded an SSRF hit
+	ssrfMetricRecorded          bool   // ensures ssrf_probe signal counter increments at most once per request
 	HeaderOrderFingerprint      string // 8-hex SHA-256 of wire header-name arrival order (Envoy ext_proc)
 	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool

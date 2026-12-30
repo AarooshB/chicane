@@ -1006,7 +1006,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.intentProbeStage = intentProbeStage
 	shibbolethStage := &ShibbolethTripwireStage{srv: s}
 	s.shibbolethStage = shibbolethStage
-	s.headerStages = make([]HeaderStage, 0, 17)
+	s.headerStages = make([]HeaderStage, 0, 18)
 	if s.entityGraphStage != nil {
 		s.headerStages = append(s.headerStages, s.entityGraphStage)
 	}
@@ -1020,6 +1020,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		&MonitorBypassStage{srv: s},
 		scannerAllowlistStage,
 		webAttackVelocityStage,
+		ssrfProbeStage,
 	)
 	if len(pol.Rules) > 0 {
 		compiledRules, err := compileCELRules(pol.Rules)

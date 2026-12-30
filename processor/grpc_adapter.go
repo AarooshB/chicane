@@ -417,12 +417,18 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.UploadSuspicious = false
 	rc.UploadObserveOnly = false
 	rc.UploadReason = ""
-	rc.SSRFSuspicious = false
-	rc.SSRFObserveOnly = false
+	priorHeaderSSRF := rc.ssrfHeaderRecorded && rc.SSRFSuspicious
+	rc.ssrfBodyDetected = false
 	rc.SSRFScanTruncated = false
-	rc.SSRFReason = ""
-	rc.SSRFTarget = ""
-	rc.SSRFCampaign = ""
+	if !priorHeaderSSRF {
+		rc.SSRFSuspicious = false
+		rc.SSRFObserveOnly = false
+		rc.SSRFReason = ""
+		rc.SSRFTarget = ""
+		rc.ssrfRawTarget = ""
+		rc.SSRFCampaign = ""
+		rc.SSRFSurface = ""
+	}
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
@@ -460,11 +466,25 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			ssrf := inspectBodyMapForSSRF(rc.BodyMap)
 			rc.SSRFScanTruncated = ssrf.truncated
 			if ssrf.suspicious {
-				rc.SSRFSuspicious = true
-				rc.SSRFObserveOnly = ssrf.observeOnly
-				rc.SSRFReason = ssrf.reason
-				rc.SSRFTarget = ssrf.target
-				rc.SSRFCampaign = ssrf.campaign
+				bodyRaw := ssrf.rawTarget
+				if bodyRaw == "" {
+					bodyRaw = ssrf.target
+				}
+				headerRaw := rc.ssrfRawTarget
+				if headerRaw == "" {
+					headerRaw = rc.SSRFTarget
+				}
+				sameAsHeader := priorHeaderSSRF && ssrf.observeOnly && ssrf.reason == rc.SSRFReason && bodyRaw == headerRaw
+				if !sameAsHeader {
+					rc.SSRFSuspicious = true
+					rc.SSRFObserveOnly = ssrf.observeOnly
+					rc.SSRFReason = ssrf.reason
+					rc.SSRFTarget = ssrf.target
+					rc.ssrfRawTarget = bodyRaw
+					rc.SSRFCampaign = ssrf.campaign
+					rc.SSRFSurface = "body"
+					rc.ssrfBodyDetected = true
+				}
 			}
 		}
 	}

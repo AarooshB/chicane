@@ -12,10 +12,13 @@ import (
 )
 
 const (
-	maxSSRFWalkDepth  = 12
-	maxSSRFWalkValues = 512
-	maxSSRFValueLen   = 4096
-	maxSSRFTargetLen  = 96
+	maxSSRFWalkDepth   = 12
+	maxSSRFWalkValues  = 512
+	maxSSRFValueLen    = 4096
+	maxSSRFTargetLen   = 96
+	maxOOBHeaderCount  = 64
+	maxOOBHostLabelLen = 63
+	maxOOBHostTotalLen = 253
 )
 
 var (
@@ -115,7 +118,9 @@ type ssrfProbeInfo struct {
 	truncated   bool
 	reason      string
 	target      string
+	rawTarget   string
 	campaign    string
+	surface     string
 }
 
 // NormalizeOOBCallbackTarget collapses per-probe random suffixes on Interactsh OAST domains
@@ -537,6 +542,7 @@ func classifySSRFHostAndPath(rawHost, port, decodedPath, escapedPath string) ssr
 				observeOnly: true,
 				reason:      "oob_callback",
 				target:      sanTarget,
+				rawTarget:   host,
 				campaign:    sanitizeLogValue(NormalizeOOBCallbackTarget(host), maxSSRFTargetLen),
 			}
 		}
@@ -730,13 +736,383 @@ func parseInetAtonPart(part string) (uint32, bool) {
 	return uint32(v), true
 }
 
+func isDNSLabelByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+func isDNSAlphaNum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isValidOOBPrefix(prefix string) bool {
+	if prefix == "" || len(prefix) > maxOOBHostTotalLen {
+		return false
+	}
+	labelLen := 0
+	for i := range len(prefix) {
+		c := prefix[i]
+		if c == '.' {
+			if labelLen == 0 || prefix[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			continue
+		}
+		if !isDNSLabelByte(c) {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > maxOOBHostLabelLen {
+			return false
+		}
+	}
+	return labelLen > 0 && prefix[len(prefix)-1] != '-'
+}
+
+func fromHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// lenientPercentDecode decodes valid %XX byte escapes (and '+' to space when plusAsSpace is true)
+// without aborting when unrelated malformed '%' characters appear elsewhere in the same header or
+// query string.
+func lenientPercentDecode(raw string, plusAsSpace bool) (string, bool) {
+	if !strings.ContainsRune(raw, '%') && (!plusAsSpace || !strings.ContainsRune(raw, '+')) {
+		return raw, false
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	changed := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '%' && i+2 < len(raw) {
+			hi, ok1 := fromHexByte(raw[i+1])
+			lo, ok2 := fromHexByte(raw[i+2])
+			if ok1 && ok2 {
+				b.WriteByte((hi << 4) | lo)
+				i += 2
+				changed = true
+				continue
+			}
+		}
+		if plusAsSpace && raw[i] == '+' {
+			b.WriteByte(' ')
+			changed = true
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	if !changed {
+		return raw, false
+	}
+	return b.String(), true
+}
+
+func hasNonASCIIByte(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// extractOOBCallbackFromText performs a bounded, linear suffix-anchored scan for both
+// scheme-bearing URLs and bare OOB/OAST callback hostnames (e.g. Interactsh, Burp Collaborator,
+// dnslog, ceye) embedded inside free-form query strings or HTTP header values. Bare root domains
+// without a valid subdomain label, parent-domain collisions (e.g. a.oast.pro.example.com), and
+// truncated boundary matches whose terminator fell past the scan cutoff are ignored.
+// Campaign-bearing Interactsh hits take precedence over non-campaign matches.
+func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
+	if len(raw) < 8 {
+		return ssrfProbeInfo{}
+	}
+	s := raw
+	if len(s) > maxSSRFValueLen {
+		s = s[:maxSSRFValueLen]
+		truncated = true
+	}
+	if hasNonASCIIByte(s) {
+		s = unicodeDotReplacer.Replace(s)
+	}
+	if !strings.ContainsRune(s, '.') {
+		return ssrfProbeInfo{}
+	}
+	low := strings.ToLower(s)
+	var best ssrfProbeInfo
+	for _, suffix := range oobCallbackSuffixes {
+		pos := 0
+		for pos < len(low) {
+			rel := strings.Index(low[pos:], suffix)
+			if rel < 0 {
+				break
+			}
+			matchStart := pos + rel
+			matchEnd := matchStart + len(suffix)
+			pos = matchEnd
+
+			// When the input was truncated at maxSSRFValueLen and no post-suffix terminator
+			// byte was inspected (including a split trailing '%' escape), reject the boundary
+			// match rather than falsely accepting a cut-off parent domain.
+			if truncated && (matchEnd >= len(low) ||
+				(matchEnd == len(low)-1 && (low[matchEnd] == '.' || low[matchEnd] == '%')) ||
+				(matchEnd == len(low)-2 && low[matchEnd] == '%')) {
+				continue
+			}
+
+			// Enforce right boundary (including non-ASCII IDN continuations) so ".oast.pro"
+			// never matches ".oast.proxy.com", "sub.oast.pro.example.com", or IDN suffixes,
+			// while permitting a trailing DNS root dot.
+			if matchEnd < len(low) {
+				next := low[matchEnd]
+				if isDNSLabelByte(next) || next == '_' || next >= 0x80 {
+					continue
+				}
+				if next == '.' && matchEnd+1 < len(low) {
+					afterDot := low[matchEnd+1]
+					if isDNSLabelByte(afterDot) || afterDot == '_' || afterDot >= 0x80 {
+						continue
+					}
+				}
+			}
+
+			// Walk backwards across valid subdomain labels, stopping at non-DNS delimiters
+			// (such as '/', '@', '=', '"', whitespace, '{', '}', or empty double-dots).
+			maxPrefix := maxOOBHostTotalLen - len(suffix)
+			start := matchStart
+			for start > 0 && matchStart-start < maxPrefix {
+				c := low[start-1]
+				if c == '.' {
+					if start == matchStart || low[start] == '.' {
+						break
+					}
+					start--
+					continue
+				}
+				if isDNSLabelByte(c) {
+					start--
+					continue
+				}
+				break
+			}
+			// Reject candidates whose left side hit the full hostname cap before a delimiter
+			// or continues into a non-ASCII IDN label.
+			if start > 0 {
+				before := low[start-1]
+				if (matchStart-start >= maxPrefix && (isDNSLabelByte(before) || before == '.')) || before >= 0x80 {
+					continue
+				}
+			}
+			prefix := strings.TrimLeft(low[start:matchStart], ".")
+			if len(prefix)+len(suffix) > maxOOBHostTotalLen || !isValidOOBPrefix(prefix) || !isDNSAlphaNum(prefix[len(prefix)-1]) {
+				continue
+			}
+			host := prefix + suffix
+			cand := ssrfProbeInfo{
+				suspicious:  true,
+				observeOnly: true,
+				reason:      "oob_callback",
+				target:      sanitizeLogValue(host, maxSSRFTargetLen),
+				rawTarget:   host,
+				campaign:    sanitizeLogValue(NormalizeOOBCallbackTarget(host), maxSSRFTargetLen),
+			}
+			if cand.campaign != "" {
+				return cand
+			}
+			if !best.suspicious {
+				best = cand
+			}
+		}
+	}
+	return best
+}
+
+func extractOOBCallbackDecoded(raw string, plusAsSpace bool) ssrfProbeInfo {
+	if len(raw) < 8 {
+		return ssrfProbeInfo{}
+	}
+	cur := raw
+	truncated := false
+	if len(cur) > maxSSRFValueLen {
+		cur = cur[:maxSSRFValueLen]
+		truncated = true
+	}
+	// Decode up to 2 layers and match only against the final decoded view so encoded hostname
+	// continuations (e.g. probe.oast.pro%2Eexample.com) cannot bypass right-boundary checks
+	// via raw fallback, while malformed '%' escapes stay intact via lenientPercentDecode.
+	for range 2 {
+		decoded, changed := lenientPercentDecode(cur, plusAsSpace)
+		if !changed {
+			break
+		}
+		cur = decoded
+		if len(cur) > maxSSRFValueLen {
+			cur = cur[:maxSSRFValueLen]
+			truncated = true
+		}
+	}
+	return extractOOBCallbackFromText(cur, truncated)
+}
+
+// inspectQueryAndHeadersForOOB scans the request query string and eligible non-Host HTTP headers
+// for observe-only OOB/OAST callback hostnames (scheme-bearing or bare) in deterministic key order.
+func inspectQueryAndHeadersForOOB(rawPath string, headers map[string]string, repeated map[string][]string, originVerifyHeader string) ssrfProbeInfo {
+	var best ssrfProbeInfo
+	if qIdx := strings.IndexByte(rawPath, '?'); qIdx >= 0 && qIdx+1 < len(rawPath) {
+		query := rawPath[qIdx+1:]
+		if fragIdx := strings.IndexByte(query, '#'); fragIdx >= 0 {
+			query = query[:fragIdx]
+		}
+		if cand := extractOOBCallbackDecoded(query, true); cand.suspicious {
+			cand.surface = "query"
+			if cand.campaign != "" {
+				return cand
+			}
+			best = cand
+		}
+	}
+
+	if len(headers) == 0 && len(repeated) == 0 {
+		return best
+	}
+	skipOrigin := strings.ToLower(strings.TrimSpace(originVerifyHeader))
+	keys := make([]string, 0, len(headers)+len(repeated))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	for k := range repeated {
+		if _, exists := headers[k]; !exists {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+
+	scanned := 0
+	for _, k := range keys {
+		if scanned >= maxOOBHeaderCount {
+			break
+		}
+		lowKey := strings.ToLower(k)
+		if strings.HasPrefix(lowKey, ":") ||
+			lowKey == "host" ||
+			lowKey == "cookie" ||
+			lowKey == "x-request-id" ||
+			strings.HasPrefix(lowKey, "x-envoy-") ||
+			(skipOrigin != "" && lowKey == skipOrigin) {
+			continue
+		}
+		if primary, ok := headers[k]; ok && len(primary) >= 8 {
+			if scanned >= maxOOBHeaderCount {
+				break
+			}
+			scanned++
+			if cand := extractOOBCallbackDecoded(primary, false); cand.suspicious {
+				cand.surface = "header"
+				if cand.campaign != "" {
+					return cand
+				}
+				if !best.suspicious {
+					best = cand
+				}
+			}
+		}
+		if lines := repeated[k]; len(lines) > 0 {
+			primary := headers[k]
+			for _, line := range lines {
+				if scanned >= maxOOBHeaderCount {
+					break
+				}
+				if line == primary || len(line) < 8 {
+					continue
+				}
+				scanned++
+				if cand := extractOOBCallbackDecoded(line, false); cand.suspicious {
+					cand.surface = "header"
+					if cand.campaign != "" {
+						return cand
+					}
+					if !best.suspicious {
+						best = cand
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
 // SSRFProbeStage detects high-confidence SSRF target URLs inside buffered JSON and
 // form-urlencoded request bodies (cloud metadata IPs including decimal/hex/octal/percent-encoded/
 // Unicode-dot/IPv4-mapped/IPv4-compatible IPv6 forms, DNS-rebinding domains, and observe-only
-// kubelet, OOB callback, and public tunnel/capture hosts).
+// kubelet, OOB callback, and public tunnel/capture hosts), plus observe-only OOB/OAST callback
+// hostnames in URL query strings and non-Host HTTP headers.
 type SSRFProbeStage struct{ srv *Server }
 
 func (s *SSRFProbeStage) Name() string { return "ssrf_probe" }
+
+func (s *SSRFProbeStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if s == nil || s.srv == nil || rc == nil {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYAVerified || rc.ScannerAllowlisted || rc.MonitorBypassed || rc.BypassFurther || rc.IsStatic {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYABodySHA256 != "" {
+		rc.ssrfHeaderDeferred = true
+		return Decision{Kind: DecisionContinue}
+	}
+	info := inspectQueryAndHeadersForOOB(rc.RawPath, rc.Headers, rc.RepeatedHeaderLines, s.srv.originVerifyHeader)
+	if !info.suspicious {
+		return Decision{Kind: DecisionContinue}
+	}
+	rc.SSRFSuspicious = true
+	rc.SSRFObserveOnly = true
+	rc.SSRFReason = info.reason
+	rc.SSRFTarget = info.target
+	rc.ssrfRawTarget = info.rawTarget
+	rc.SSRFCampaign = info.campaign
+	rc.SSRFSurface = info.surface
+	rc.ssrfHeaderRecorded = true
+	s.emitObservedHeaderOOB(rc, info)
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *SSRFProbeStage) emitObservedHeaderOOB(rc *RequestContext, info ssrfProbeInfo) {
+	reason := info.reason
+	if reason == "" {
+		reason = "oob_callback"
+	}
+	if !rc.ssrfMetricRecorded {
+		s.srv.incSSRFProbe()
+		rc.ssrfMetricRecorded = true
+	}
+	s.srv.publishCanaryIPTaint(rc, "ssrf_probe_observed:"+reason)
+	attrs := []slog.Attr{
+		slog.String("defense.ssrf_reason", reason),
+		slog.String("defense.ssrf_target", info.target),
+		slog.Bool("defense.ssrf_observe_only", true),
+		slog.Bool("defense.ssrf_scan_truncated", false),
+		slog.Bool("defense.ssrf_streamed_tracked", false),
+	}
+	if info.surface != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_surface", info.surface))
+	}
+	if info.campaign != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_campaign", info.campaign))
+	}
+	s.srv.logTelemetry(rc, "ssrf_probe_detected", attrs...)
+}
 
 func (s *SSRFProbeStage) OnRequestBody(rc *RequestContext) Decision {
 	return s.evaluate(rc, true)
@@ -753,7 +1129,46 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 	if s == nil || s.srv == nil || rc == nil {
 		return Decision{Kind: DecisionContinue}
 	}
-	if rc.KYAVerified || rc.ScannerAllowlisted || rc.BypassFurther {
+	if rc.KYAVerified || rc.ScannerAllowlisted || rc.MonitorBypassed || rc.BypassFurther {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.ssrfHeaderDeferred {
+		rc.ssrfHeaderDeferred = false
+		hdrInfo := inspectQueryAndHeadersForOOB(rc.RawPath, rc.Headers, rc.RepeatedHeaderLines, s.srv.originVerifyHeader)
+		if hdrInfo.suspicious {
+			hdrRaw := hdrInfo.rawTarget
+			if hdrRaw == "" {
+				hdrRaw = hdrInfo.target
+			}
+			curRaw := rc.ssrfRawTarget
+			if curRaw == "" {
+				curRaw = rc.SSRFTarget
+			}
+			if !rc.SSRFSuspicious {
+				rc.SSRFSuspicious = true
+				rc.SSRFObserveOnly = true
+				rc.SSRFReason = hdrInfo.reason
+				rc.SSRFTarget = hdrInfo.target
+				rc.ssrfRawTarget = hdrRaw
+				rc.SSRFCampaign = hdrInfo.campaign
+				rc.SSRFSurface = hdrInfo.surface
+				rc.ssrfHeaderRecorded = true
+				s.emitObservedHeaderOOB(rc, hdrInfo)
+			} else if !rc.SSRFObserveOnly || rc.SSRFReason != hdrInfo.reason || curRaw != hdrRaw {
+				// Emit the deferred observe-only header/query hit independently without
+				// overwriting the body detection fields needed for enforcement or telemetry.
+				s.emitObservedHeaderOOB(rc, hdrInfo)
+			}
+		}
+	}
+	if rc.ssrfHeaderRecorded && !rc.ssrfBodyDetected {
+		if rc.SSRFScanTruncated {
+			s.srv.logTelemetry(
+				rc,
+				"ssrf_probe_scan_truncated",
+				slog.Bool("defense.ssrf_scan_truncated", true),
+			)
+		}
 		return Decision{Kind: DecisionContinue}
 	}
 	if !rc.SSRFSuspicious {
@@ -771,7 +1186,10 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 		reason = "suspicious_ssrf"
 	}
 
-	s.srv.incSSRFProbe()
+	if !rc.ssrfMetricRecorded {
+		s.srv.incSSRFProbe()
+		rc.ssrfMetricRecorded = true
+	}
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	enforce := !rc.SSRFObserveOnly && !crossOrigin && !ambiguousBrowser && rc.Mode != ModeObserve
@@ -802,6 +1220,9 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 		slog.Bool("defense.ssrf_observe_only", rc.SSRFObserveOnly),
 		slog.Bool("defense.ssrf_scan_truncated", rc.SSRFScanTruncated),
 		slog.Bool("defense.ssrf_streamed_tracked", !allowImmediate),
+	}
+	if rc.SSRFSurface != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_surface", rc.SSRFSurface))
 	}
 	if rc.SSRFCampaign != "" {
 		attrs = append(attrs, slog.String("defense.ssrf_campaign", rc.SSRFCampaign))
