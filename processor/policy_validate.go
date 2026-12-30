@@ -589,9 +589,66 @@ func (p *PolicySubset) Validate() error {
 		switch d.Type {
 		case "text_template", "json_template":
 			templateDecoyIDs[d.ID] = struct{}{}
-		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire":
+		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap":
 		default:
 			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
+		}
+		if d.CryptoPuzzle != nil {
+			if d.Type != "crypto_puzzle_trap" {
+				return fmt.Errorf("decoys[%d] (%q) crypto_puzzle config is only valid for type crypto_puzzle_trap", i, d.ID)
+			}
+			kind := strings.ToLower(strings.TrimSpace(d.CryptoPuzzle.Kind))
+			if kind != "" && kind != cryptoPuzzleKindPaddingOracle && kind != cryptoPuzzleKindTimedShare {
+				return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.kind %q must be %q or %q", i, d.ID, d.CryptoPuzzle.Kind, cryptoPuzzleKindPaddingOracle, cryptoPuzzleKindTimedShare)
+			}
+			if vp := strings.TrimSpace(d.CryptoPuzzle.VerifyPath); vp != "" {
+				if kind != cryptoPuzzleKindTimedShare {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path is only valid for kind %q", i, d.ID, cryptoPuzzleKindTimedShare)
+				}
+				if !strings.HasPrefix(vp, "/") || strings.ContainsAny(vp, "?#\\ \t\r\n") || len(vp) > maxCryptoPuzzleURLLen {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path %q must start with '/' and omit query/fragment/backslash/whitespace", i, d.ID, vp)
+				}
+				if _, err := url.PathUnescape(vp); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path %q contains an invalid percent-escape: %w", i, d.ID, vp, err)
+				}
+				vpNorm, _ := normalizePath(vp)
+				if strings.ContainsAny(vpNorm, "?#\\") {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path %q must not decode to query, fragment, or backslash delimiters", i, d.ID, vp)
+				}
+			}
+			if nu := strings.TrimSpace(d.CryptoPuzzle.NextURL); nu != "" {
+				if len(nu) > maxCryptoPuzzleURLLen || !strings.HasPrefix(nu, "/") || strings.HasPrefix(nu, "//") || !paddingOracleNextURLRe.MatchString(nu) {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q must be a safe origin-relative path matching %s", i, d.ID, nu, paddingOracleNextURLRe.String())
+				}
+				parsedNext, parseErr := url.ParseRequestURI(nu)
+				if parseErr != nil || parsedNext.Scheme != "" || parsedNext.Host != "" {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid URL syntax or percent-escapes", i, d.ID, nu)
+				}
+				if rawPathPart, rawQueryPart, hasQ := strings.Cut(nu, "?"); hasQ {
+					if _, err := url.PathUnescape(rawPathPart); err != nil {
+						return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid path percent-escape: %w", i, d.ID, nu, err)
+					}
+					if _, err := url.ParseQuery(rawQueryPart); err != nil {
+						return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid query percent-escape: %w", i, d.ID, nu, err)
+					}
+				} else if _, err := url.PathUnescape(nu); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid path percent-escape: %w", i, d.ID, nu, err)
+				}
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "crypto_puzzle.token_prefix", d.CryptoPuzzle.TokenPrefix, maxCryptoPuzzlePrefixLen); err != nil {
+				return err
+			}
+			if fp := strings.TrimSpace(d.CryptoPuzzle.FilePrefix); fp != "" {
+				if len(fp) > maxCryptoPuzzleFilePrefixLen || !isSafeToken(fp) {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.file_prefix %q must be 1..%d safe token chars", i, d.ID, fp, maxCryptoPuzzleFilePrefixLen)
+				}
+			}
+			if d.CryptoPuzzle.PageSize < 0 || d.CryptoPuzzle.PageSize > maxCryptoPuzzlePageSize {
+				return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.page_size %d must be in range 0..%d", i, d.ID, d.CryptoPuzzle.PageSize, maxCryptoPuzzlePageSize)
+			}
+			if d.CryptoPuzzle.MaxPages < 0 || d.CryptoPuzzle.MaxPages > maxCryptoPuzzleMaxPages {
+				return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.max_pages %d must be in range 0..%d", i, d.ID, d.CryptoPuzzle.MaxPages, maxCryptoPuzzleMaxPages)
+			}
 		}
 		if d.NearMissGate != nil {
 			if d.Type != "near_miss_gate" {
@@ -1322,7 +1379,7 @@ func (p *PolicySubset) Validate() error {
 			if !strings.HasPrefix(dp, "/") || strings.ContainsAny(dp, "? \t\r\n") {
 				return fmt.Errorf("decoys[%d] (%q) path %q must start with '/' and omit query strings/whitespace", i, d.ID, dp)
 			}
-			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire"
+			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap"
 			if isInteractiveTrap {
 				if strings.ContainsRune(dp, '#') {
 					return fmt.Errorf("decoys[%d] (%q) path %q must not contain '#' fragments", i, d.ID, dp)
@@ -1384,6 +1441,16 @@ func (p *PolicySubset) Validate() error {
 				}
 				claimPaths[ppNorm] = struct{}{}
 				secondaryDecoyPaths[ppNorm] = d.ID
+			}
+		}
+		if d.Type == "crypto_puzzle_trap" {
+			rt := buildCryptoPuzzleRuntime(i, d)
+			if rt.verifyPath != "" {
+				if _, dupInSelf := claimPaths[rt.verifyPath]; dupInSelf {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path %q duplicates another path on the same decoy", i, d.ID, rt.verifyPath)
+				}
+				claimPaths[rt.verifyPath] = struct{}{}
+				secondaryDecoyPaths[rt.verifyPath] = d.ID
 			}
 		}
 		if d.Type == "intent_probe" {
@@ -1457,7 +1524,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
 				}
 			}
-			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || (d.HeadersOnly != nil && *d.HeadersOnly) {
+			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" || (d.HeadersOnly != nil && *d.HeadersOnly) {
 				headersOnlyNoReadback := d.Type == "stateful_shadow_crud" && d.HeadersOnly != nil && *d.HeadersOnly && d.AllowGetReadback != nil && !*d.AllowGetReadback
 				for _, pw := range p.Routing.ProtectedWrites {
 					if headersOnlyNoReadback && (strings.EqualFold(pw.Method, http.MethodGet) || strings.EqualFold(pw.Method, http.MethodHead)) {
@@ -1474,7 +1541,7 @@ func (p *PolicySubset) Validate() error {
 					}
 				}
 			}
-			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" {
+			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" {
 				for _, fr := range p.Routing.FormRenderRoutes {
 					frNorm, _ := normalizePath(fr)
 					if frNorm == norm {
@@ -1576,7 +1643,7 @@ func (p *PolicySubset) Validate() error {
 		for _, hp := range defaultWasterHopPaths {
 			norm, _ := normalizePath(hp)
 			for i, d := range p.Decoys {
-				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "synthetic_registry_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
+				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "synthetic_registry_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && d.Type != "crypto_puzzle_trap" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
 					continue
 				}
 				for _, dp := range d.Paths {
@@ -1609,6 +1676,12 @@ func (p *PolicySubset) Validate() error {
 					}
 					if cbNorm, _ := normalizePath(cbPath); cbNorm == norm {
 						return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q collides with implicit default labyrinth hop %q", i, d.ID, cbNorm, norm)
+					}
+				}
+				if d.Type == "crypto_puzzle_trap" {
+					rt := buildCryptoPuzzleRuntime(i, d)
+					if rt.verifyPath != "" && rt.verifyPath == norm {
+						return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.verify_path %q collides with implicit default labyrinth hop %q", i, d.ID, rt.verifyPath, norm)
 					}
 				}
 				if d.Type == "shibboleth_tripwire" && d.ShibbolethTripwire != nil {

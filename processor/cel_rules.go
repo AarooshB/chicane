@@ -694,7 +694,7 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && s.srv.isShibbolethTripwirePath(rc.Path)) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
 	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
@@ -997,7 +997,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && s.srv.isShibbolethTripwirePath(rc.Path)) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
 	if s.waster != nil {
@@ -1171,7 +1171,7 @@ func (s *CELRuleStage) applyMatch(rc *RequestContext, r compiledCELRule, bodyPha
 			if s.srv.isCanaryPath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
-			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
+			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isCryptoPuzzlePath(rc.Path) || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
 			if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
