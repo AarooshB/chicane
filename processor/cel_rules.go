@@ -99,7 +99,10 @@ type compiledCELRule struct {
 	headerVars       []string // the variables it reads that hold headers
 	usesDecodedQuery bool
 	usesBodyFields   bool
+	usesBodySignals  bool
 }
+
+var celCompileMu sync.Mutex
 
 var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 	return cel.NewEnv(
@@ -148,6 +151,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("credential_ip_count", cel.IntType),
 		cel.Variable("multi_class_web_attack", cel.BoolType),
 		cel.Variable("web_attack_class_count", cel.IntType),
+		cel.Variable("synthetic_form_email", cel.BoolType),
+		cel.Variable("synthetic_form_email_count", cel.IntType),
 		cel.Variable("ua_family_count", cel.IntType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
@@ -408,18 +413,22 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			return nil, fmt.Errorf("rules[%d] (%q) when expression exceeds %d bytes", i, id, maxCELExprLen)
 		}
 
+		celCompileMu.Lock()
 		ast, iss := env.Compile(expr)
+		celCompileMu.Unlock()
 		if iss != nil && iss.Err() != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) compile CEL: %w", i, id, iss.Err())
 		}
 		if !ast.OutputType().IsExactType(cel.BoolType) {
 			return nil, fmt.Errorf("rules[%d] (%q) CEL expression must return bool, got %s", i, id, ast.OutputType())
 		}
+		celCompileMu.Lock()
 		prg, err := env.Program(ast, cel.CostTracking(nil), cel.CostLimit(maxCELCostLimit))
+		celCompileMu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
-		usesFormRendered, usesDecodedQuery, usesBodyFields := false, false, false
+		usesFormRendered, usesDecodedQuery, usesBodyFields, usesBodySignals := false, false, false, false
 		var headerVars []string
 		for _, refInfo := range ast.NativeRep().ReferenceMap() {
 			if refInfo == nil {
@@ -432,6 +441,8 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 				usesDecodedQuery = true
 			case celVarBodyFields:
 				usesBodyFields = true
+			case "synthetic_form_email", "synthetic_form_email_count":
+				usesBodySignals = true
 			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
 				headerVars = append(headerVars, refInfo.Name)
 			}
@@ -446,6 +457,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			headerVars:       headerVars,
 			usesDecodedQuery: usesDecodedQuery,
 			usesBodyFields:   usesBodyFields,
+			usesBodySignals:  usesBodySignals,
 		})
 	}
 	return out, nil
@@ -466,6 +478,7 @@ type CELRuleStage struct {
 	usesDecodedQuery     bool
 	bodyUsesFormRendered bool
 	bodyUsesDecodedQuery bool
+	hasBodySignals       bool
 	maxURLLen            int
 }
 
@@ -492,7 +505,9 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 	var headerRules, bodyRules []compiledCELRule
 	usesForm, usesDecodedQuery := false, false
 	bodyUsesForm, bodyUsesDecodedQuery := false, false
+	hasBodySignals := false
 	for _, r := range rules {
+		hasBodySignals = hasBodySignals || r.usesBodySignals
 		if r.usesBodyFields {
 			bodyRules = append(bodyRules, r)
 			bodyUsesForm = bodyUsesForm || r.usesFormRendered
@@ -501,6 +516,14 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 			headerRules = append(headerRules, r)
 			usesForm = usesForm || r.usesFormRendered
 			usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
+			// Also evaluate non-allow rules referencing body-updated behavioral signals
+			// (e.g. synthetic_form_email) during OnRequestBody on protected_writes / shadowed
+			// body routes so the threshold-crossing write itself can match immediately.
+			if r.usesBodySignals && r.spec.Action != CELActionAllow {
+				bodyRules = append(bodyRules, r)
+				bodyUsesForm = bodyUsesForm || r.usesFormRendered
+				bodyUsesDecodedQuery = bodyUsesDecodedQuery || r.usesDecodedQuery
+			}
 		}
 	}
 
@@ -523,6 +546,7 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 		usesDecodedQuery:     usesDecodedQuery,
 		bodyUsesFormRendered: bodyUsesForm,
 		bodyUsesDecodedQuery: bodyUsesDecodedQuery,
+		hasBodySignals:       hasBodySignals,
 		maxURLLen:            cmp.Or(srv.pol.MaxURLLength, defaultURLLengthLimit),
 	}
 }
@@ -597,6 +621,8 @@ func (s *CELRuleStage) buildVarsWithBody(rc *RequestContext, bodyFields map[stri
 		"credential_ip_count":           int64(rc.CredentialIPCount),
 		"multi_class_web_attack":        rc.MultiClassWebAttackFlagged,
 		"web_attack_class_count":        int64(rc.WebAttackClassCount),
+		"synthetic_form_email":          rc.SyntheticFormEmailFlagged,
+		"synthetic_form_email_count":    int64(rc.SyntheticFormEmailCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
 	}
 }
@@ -1093,8 +1119,25 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
 	}
-	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery, 0)
-	if !matched {
+	// Evaluate body_fields rules unconditionally; only re-evaluate dual-phase body-signal rules
+	// when the buffered body actually changed synthetic_form_email / synthetic_form_email_count.
+	// Keep the full ordered candidate set intact so an earlier header winner is never removed to
+	// promote a lower-priority rule; if the same rule wins again, suppress duplicate side effects.
+	var candidates []compiledCELRule
+	if rc.syntheticFormEmailChanged {
+		candidates = s.bodyRules
+	} else {
+		for _, cr := range s.bodyRules {
+			if cr.usesBodyFields {
+				candidates = append(candidates, cr)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return Decision{Kind: DecisionContinue}
+	}
+	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0)
+	if !matched || r.spec.ID == rc.MatchedCELRuleID {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

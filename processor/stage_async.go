@@ -331,6 +331,7 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.PageReaderAttackFlagged ||
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
+		(rc.SessionCookieBound && (rc.MultiClassWebAttackFlagged || rc.SyntheticFormEmailFlagged)) ||
 		rc.DeclaredAssessment
 }
 
@@ -408,6 +409,24 @@ func (s *AsyncDecisionStage) enqueueErrorExplorationFollowUp(rc *RequestContext)
 	s.enqueue(rc, "err_explore:"+rc.SessionHash, true)
 }
 
+// enqueueBodySignalFollowUp dispatches a bounded, advisory-only follow-up evaluation when a
+// cookie-bound request newly flips a body-derived velocity signal (multi_class_web_attack or
+// synthetic_form_email) during OnRequestBody, ensuring Tier-2 receives the updated snapshot
+// without risking cookieless shared-NAT enforcement. signalKind ("web" or "email") isolates
+// reservations so one signal crossing first cannot suppress the other crossing later.
+func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext, signalKind string) {
+	if s == nil || rc == nil || rc.SessionHash == "" || !rc.SessionCookieBound {
+		return
+	}
+	if !rc.MultiClassWebAttackFlagged && !rc.SyntheticFormEmailFlagged {
+		return
+	}
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+		return
+	}
+	s.enqueue(rc, "body_sig:"+signalKind+":"+rc.SessionHash, true)
+}
+
 func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advisoryOnly bool) {
 	// 1. Skip enqueueing when the circuit breaker is open during an upstream evaluator outage.
 	if s.breaker.State() == gobreaker.StateOpen {
@@ -426,7 +445,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	}
 	// A prior generic classification lacks the subsequent confirmed action evidence.
 	reservation := rc.SessionHash
-	if advisoryOnly && bucketKey != "" && (rc.Trajectory.Score > 0 || strings.HasPrefix(bucketKey, "err_explore:")) {
+	if advisoryOnly && bucketKey != "" && (rc.Trajectory.Score > 0 || strings.HasPrefix(bucketKey, "err_explore:") || strings.HasPrefix(bucketKey, "body_sig:")) {
 		reservation = bucketKey
 	}
 	tok, claimed := s.claimInFlightWithBucket(reservation, bucketKey, advisoryOnly)
@@ -459,6 +478,14 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 		advIdentityCount = rc.IdentityBreadthCount
 		advASNCount = rc.ASNBreadthCount
 	}
+	var snapMultiClass, snapSynthEmail bool
+	var snapWebAttackCount, snapSynthEmailCount int
+	if rc.SessionCookieBound {
+		snapMultiClass = rc.MultiClassWebAttackFlagged
+		snapWebAttackCount = rc.WebAttackClassCount
+		snapSynthEmail = rc.SyntheticFormEmailFlagged
+		snapSynthEmailCount = rc.SyntheticFormEmailCount
+	}
 	host := normalizeHost(rc.Headers[":authority"])
 	if host == "" {
 		host = normalizeHost(rc.Headers["host"])
@@ -475,34 +502,38 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 			host:           sanitizeLogValue(host, 128),
 			advisoryOnly:   advisoryOnly,
 			snap: ClusterSnapshot{
-				Trajectory:                rc.Trajectory,
-				ClusterKey:                rc.SessionHash,
-				SessionCount:              1, // snapshot carries telemetry for this single session; breadth is sent separately
-				SamplePaths:               samplePaths,
-				UserAgent:                 sanitizeLogValue(rc.Headers["user-agent"], 256),
-				ActorClass:                string(actorClass),
-				StaticRatio:               float64(rc.StaticCount) / float64(max(total, 1)),
-				SwarmSessions:             rc.SwarmSessionCount,
-				SwarmScope:                rc.SwarmScope,
-				ClientASN:                 rc.ClientASN,
-				IdentityBreadthCount:      advIdentityCount,
-				ASNBreadthCount:           advASNCount,
-				SessionCookieBound:        rc.SessionCookieBound,
-				SessionSawWrite:           rc.SessionSawWrite,
-				ReconTainted:              rc.HasSessionConfirmedReconTaint(),
-				CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
-				IPIntelCategory:           string(rc.IPIntelCategory),
-				IPIntelGroup:              rc.IPIntelGroup,
-				IPIntelProvider:           rc.IPIntelProvider,
-				IPIntelKnownSwarm:         rc.IPIntelKnownSwarm,
-				IPIntelVerifiedAIProvider: rc.IPIntelVerifiedAIProvider,
-				IPIntelSpoofedAIUA:        rc.IPIntelSpoofedAIUA,
-				HeaderIdentityConflict:    rc.HeaderIdentityConflict,
-				FetchMetadataConflict:     rc.FetchMetadataConflict,
-				HeadlessClientHints:       rc.HeadlessClientHints,
-				ErrorExplorationFlagged:   rc.ErrorExplorationFlagged,
-				ErrorExplorationRetries:   rc.ErrorExplorationRetries,
-				ErrorExplorationRoutes:    rc.ErrorExplorationRoutes,
+				Trajectory:                 rc.Trajectory,
+				ClusterKey:                 rc.SessionHash,
+				SessionCount:               1, // snapshot carries telemetry for this single session; breadth is sent separately
+				SamplePaths:                samplePaths,
+				UserAgent:                  sanitizeLogValue(rc.Headers["user-agent"], 256),
+				ActorClass:                 string(actorClass),
+				StaticRatio:                float64(rc.StaticCount) / float64(max(total, 1)),
+				SwarmSessions:              rc.SwarmSessionCount,
+				SwarmScope:                 rc.SwarmScope,
+				ClientASN:                  rc.ClientASN,
+				IdentityBreadthCount:       advIdentityCount,
+				ASNBreadthCount:            advASNCount,
+				SessionCookieBound:         rc.SessionCookieBound,
+				SessionSawWrite:            rc.SessionSawWrite,
+				ReconTainted:               rc.HasSessionConfirmedReconTaint(),
+				CanaryIPTainted:            rc.HasEnforcedCanaryIPTaint(),
+				IPIntelCategory:            string(rc.IPIntelCategory),
+				IPIntelGroup:               rc.IPIntelGroup,
+				IPIntelProvider:            rc.IPIntelProvider,
+				IPIntelKnownSwarm:          rc.IPIntelKnownSwarm,
+				IPIntelVerifiedAIProvider:  rc.IPIntelVerifiedAIProvider,
+				IPIntelSpoofedAIUA:         rc.IPIntelSpoofedAIUA,
+				HeaderIdentityConflict:     rc.HeaderIdentityConflict,
+				FetchMetadataConflict:      rc.FetchMetadataConflict,
+				HeadlessClientHints:        rc.HeadlessClientHints,
+				ErrorExplorationFlagged:    rc.ErrorExplorationFlagged,
+				ErrorExplorationRetries:    rc.ErrorExplorationRetries,
+				ErrorExplorationRoutes:     rc.ErrorExplorationRoutes,
+				MultiClassWebAttackFlagged: snapMultiClass,
+				WebAttackClassCount:        snapWebAttackCount,
+				SyntheticFormEmailFlagged:  snapSynthEmail,
+				SyntheticFormEmailCount:    snapSynthEmailCount,
 			},
 		}:
 			enqueued = true
@@ -764,6 +795,8 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 			switch {
 			case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
 				event = "async_evaluator_error_exploration_advisory"
+			case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "body_sig:"):
+				event = "async_evaluator_body_signal_advisory"
 			case item.advisoryOnly && snap.Trajectory.Score > 0:
 				event = "async_evaluator_trajectory_advisory"
 			case item.advisoryOnly:
