@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,6 +92,7 @@ func (s *CDNFormProofStage) OnRequestHeaders(rc *RequestContext) Decision {
 	now := time.Now()
 	token, exp := s.srv.mintCDNFormProof(rc.SessionHash, now)
 	s.srv.incCDNFormProofMinted()
+	s.srv.promoteCDNProofAdvisoryHuman(rc, 0.75, evHumanCDNFormMint)
 	s.srv.logTelemetry(rc, "cdn_form_proof_minted")
 	body, err := json.Marshal(struct {
 		Proof     string `json:"proof"`
@@ -255,12 +257,48 @@ func (s *Server) evaluateCDNFormProofOnce(rc *RequestContext, now time.Time) {
 	if s.verifyCDNFormProof(rc, now) {
 		rc.FormRendered = true
 		s.incCDNFormProofVerified(rc.Method, rc.ProtectedRoute)
+		s.promoteCDNProofAdvisoryHuman(rc, 0.78, evHumanCDNFormProof)
 		s.logTelemetry(
 			rc,
 			"cdn_form_proof_verified",
 			slog.String("defense.route", rc.ProtectedRoute),
 			slog.String("http.request_id", sanitizeLogValue(rc.Headers["x-request-id"], 128)),
 		)
+	}
+}
+
+func (s *Server) promoteCDNProofAdvisoryHuman(rc *RequestContext, confidence float64, evidence []string) {
+	if rc == nil || rc.Actor.Class != ActorUnknown {
+		return
+	}
+	if rc.CanaryTripped ||
+		rc.HandmadeMozillaUA ||
+		rc.HeaderIdentityConflict ||
+		rc.FetchMetadataConflict ||
+		rc.HeadlessClientHints ||
+		rc.TLSNameMismatch ||
+		rc.SeveralSignsFlagged ||
+		rc.MatchedCELRuleID != "" ||
+		rc.ActiveDecision != nil ||
+		s.isLocallyShadowed(rc.SessionHash) {
+		return
+	}
+	rc.Actor = ActorVerdict{
+		Class:        ActorHuman,
+		Confidence:   confidence,
+		Evidence:     evidence,
+		AdvisoryOnly: true,
+	}
+}
+
+func clearCDNProofAdvisoryHuman(rc *RequestContext) {
+	if rc != nil && rc.Actor.AdvisoryOnly && rc.Actor.Class == ActorHuman &&
+		slices.Equal(rc.Actor.Evidence, evHumanCDNFormProof) {
+		rc.Actor = ActorVerdict{
+			Class:      ActorUnknown,
+			Confidence: 0.50,
+			Evidence:   evInsufficient,
+		}
 	}
 }
 

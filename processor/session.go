@@ -198,7 +198,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if rc.SessionHash == "" {
 		nowSec := float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
-		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit || rc.SkipStaticHumanCredit, hasSecFetch, ua, uaInfo)
 		var (
 			triggeredMedSignals []string
 			severalJustFired    bool
@@ -281,7 +281,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
 		rc.SessionSawWrite = tel.SawWrite
-		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies, false)
 		for _, sigName := range triggeredMedSignals {
 			s.incBehavioralSignal(sigName)
 		}
@@ -311,7 +311,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	} else {
 		tel = &SessionTelemetry{}
 	}
-	tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+	tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit || rc.SkipStaticHumanCredit, hasSecFetch, ua, uaInfo)
 	// Expire medium signals older than the 1-hour window before evaluating current ingress signals.
 	tel.pruneMediumSignals(nowSec)
 	var (
@@ -457,7 +457,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.ErrorExplorationFlagged = tel.ErrorExplorationFlagged
 	rc.ErrorExplorationRetries = tel.ErrorExplorationRetries
 	rc.ErrorExplorationRoutes = tel.ErrorExplorationRoutes
-	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+	shadowedNow := s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash)
+	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies, shadowedNow)
 	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
 		rc.Actor = ActorVerdict{
 			Class:            ActorAIAgent,
@@ -523,8 +524,67 @@ func (s *Server) markShadowed(sessionHash string) {
 	if sessionHash == "" {
 		return
 	}
+	if s.shadowActorCache != nil {
+		s.shadowActorCache.Add(sessionHash, true)
+	}
 	s.shadowed.Add(sessionHash, time.Now())
 	s.redis.SetEXAsync(s.redisKey("shadow:"+sessionHash), "1", int(shadowTTL.Seconds()))
+}
+
+func (s *Server) isShadowActorCachedPositive(sessionHash string) bool {
+	if sessionHash == "" || s.shadowActorCache == nil {
+		return false
+	}
+	val, ok := s.shadowActorCache.Get(sessionHash)
+	return ok && val
+}
+
+// isShadowedForActor checks local enforcement caches first, then a short-lived classification-only
+// cache (60s TTL) backed by a confirmed Valkey MGet lookup (honoring a 5s outage backoff on
+// transport failure without caching errors as session misses or touching enforcement `s.shadowed`).
+func (s *Server) isShadowedForActor(sessionHash string) bool {
+	if sessionHash == "" {
+		return false
+	}
+	if s.isLocallyShadowed(sessionHash) {
+		return true
+	}
+	if s.shadowActorCache != nil {
+		if cached, ok := s.shadowActorCache.Get(sessionHash); ok {
+			return cached
+		}
+	}
+	if !s.redis.Enabled() {
+		return false
+	}
+	nowMs := time.Now().UnixMilli()
+	if nowMs < s.shadowActorBackoffUntil.Load() {
+		return false
+	}
+	key := s.redisKey("shadow:" + sessionHash)
+	vals := s.redis.MGet([]string{key})
+	if vals == nil {
+		s.shadowActorBackoffUntil.Store(nowMs + int64((5*time.Second)/time.Millisecond))
+		return false
+	}
+	hit := vals[key] == "1"
+	if s.shadowActorCache != nil {
+		s.shadowActorCache.Add(sessionHash, hit)
+	}
+	return hit
+}
+
+func (s *Server) applyShadowedSessionActor(rc *RequestContext) {
+	if rc == nil {
+		return
+	}
+	if rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman {
+		rc.Actor = ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.85,
+			Evidence:   evShadowedSession,
+		}
+	}
 }
 
 // isLocallyShadowed checks only the bounded local shadow/voided LRU caches without triggering a
@@ -695,6 +755,23 @@ func (s *Server) isStaticPath(p string) bool {
 		if strings.HasPrefix(p, pref) {
 			return true
 		}
+	}
+	return false
+}
+
+// isCrawlerMetaStaticPath identifies static-fast-path metadata files routinely fetched by
+// crawlers and scanners that must never award browser subresource StaticCount human credit.
+func isCrawlerMetaStaticPath(p string) bool {
+	low := strings.ToLower(p)
+	if low == "/robots.txt" || low == "/.well-known/security.txt" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(low, "/sitemap"); ok {
+		if rest == "" {
+			return true
+		}
+		c := rest[0]
+		return c == '.' || c == '-' || c == '_' || c == '/' || (c >= '0' && c <= '9')
 	}
 	return false
 }
