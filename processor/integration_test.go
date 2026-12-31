@@ -1394,6 +1394,38 @@ decoys:
 		mustSub.NoError(pErr)
 		is.False(existsAfterPrune)
 	})
+
+	t.Run("route shield matches follow Valkey refreshes", func(t *testing.T) {
+		storeA := newRouteShieldStore(srvA.redis, "route-shield-snapshot-test:", "test")
+		storeB := newRouteShieldStore(srvB.redis, "route-shield-snapshot-test:", "test")
+		now := time.Unix(1_800_000_000, 0)
+		input := RouteShieldInput{
+			ID: "shared", PathPrefix: "/api", Mode: RouteShieldShadowUnverified, Methods: []string{"GET"},
+		}
+		initial, dropped, err := storeA.Set(input, now)
+		require.NoError(t, err)
+		require.False(t, dropped)
+		got, found := storeB.Match("GET", "/api/order", now)
+		require.True(t, found)
+		require.Equal(t, initial, got)
+
+		now = now.Add(routeShieldSyncWindow)
+		input.Mode = RouteShieldBlockUnverified
+		updated, dropped, err := storeA.Set(input, now)
+		require.NoError(t, err)
+		require.False(t, dropped)
+		got, found = storeB.Match("GET", "/api/order", now)
+		require.True(t, found)
+		require.Equal(t, updated, got)
+
+		now = now.Add(routeShieldSyncWindow)
+		removed, dropped, err := storeA.Delete(input.ID, "", now)
+		require.NoError(t, err)
+		require.False(t, dropped)
+		require.Equal(t, 1, removed)
+		_, found = storeB.Match("GET", "/api/order", now)
+		require.False(t, found)
+	})
 }
 
 func TestIntegrationRealEnvoyExtProcEndToEnd(t *testing.T) {

@@ -77,8 +77,8 @@ type RouteShieldInput struct {
 	TTLSeconds *int64          `json:"ttl_seconds,omitempty"`
 }
 
-// RouteShieldStore maintains active per-route runtime shields with an atomic zero-overhead
-// fast path when empty and optional atomic per-field Valkey Hash replication across replicas.
+// RouteShieldStore maintains active per-route runtime shields with lock-free steady-state
+// matching and optional per-field Valkey Hash replication across replicas.
 type RouteShieldStore struct {
 	redis      *RedisMirror
 	prefix     string
@@ -88,10 +88,16 @@ type RouteShieldStore struct {
 	shields        map[string]RouteShield
 	localDirty     map[string]RouteShield // local shields whose Valkey HSET failed; preserved across syncs until expiry/delete
 	syncGen        uint64                 // incremented on every local Set/Delete so stale in-flight refreshes never clobber concurrent mutations
-	hasActive      atomic.Bool
+	matchSnapshot  atomic.Pointer[routeShieldMatchSnapshot]
 	nextSyncMs     atomic.Int64
 	backoffUntilMs atomic.Int64
 	droppedWrites  atomic.Int64
+}
+
+// routeShieldMatchSnapshot and the Methods slices it references are immutable after publication.
+type routeShieldMatchSnapshot struct {
+	shields    []RouteShield // longest prefix, highest mode rank, then smallest ID
+	nextExpiry int64         // earliest expiry, in Unix seconds
 }
 
 func newRouteShieldStore(redis *RedisMirror, prefix, policyName string) *RouteShieldStore {
@@ -122,22 +128,65 @@ func (st *RouteShieldStore) Count() int {
 	nowUnix := time.Now().Unix()
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.pruneExpiredLocked(nowUnix)
+	if st.pruneExpiredLocked(nowUnix) {
+		st.publishMatchSnapshotLocked()
+	}
 	return len(st.shields)
 }
 
-func (st *RouteShieldStore) pruneExpiredLocked(nowUnix int64) {
+func (st *RouteShieldStore) pruneExpiredShieldsLocked(nowUnix int64) {
 	for id, sh := range st.shields {
 		if sh.ExpiresAt <= nowUnix {
 			delete(st.shields, id)
 		}
 	}
+}
+
+func (st *RouteShieldStore) pruneExpiredLocked(nowUnix int64) bool {
+	before := len(st.shields)
+	st.pruneExpiredShieldsLocked(nowUnix)
 	for id, sh := range st.localDirty {
 		if sh.ExpiresAt <= nowUnix {
 			delete(st.localDirty, id)
 		}
 	}
-	st.hasActive.Store(len(st.shields) > 0)
+	return before != len(st.shields)
+}
+
+func (st *RouteShieldStore) publishMatchSnapshotLocked() {
+	if len(st.shields) == 0 {
+		st.matchSnapshot.Store(nil)
+		return
+	}
+	snapshot := &routeShieldMatchSnapshot{shields: make([]RouteShield, 0, len(st.shields))}
+	for _, sh := range st.shields {
+		if len(snapshot.shields) == 0 || sh.ExpiresAt < snapshot.nextExpiry {
+			snapshot.nextExpiry = sh.ExpiresAt
+		}
+		snapshot.shields = append(snapshot.shields, sh)
+	}
+	slices.SortFunc(snapshot.shields, func(a, b RouteShield) int {
+		if order := cmp.Compare(len(b.PathPrefix), len(a.PathPrefix)); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(routeShieldModeRank(b.Mode), routeShieldModeRank(a.Mode)); order != 0 {
+			return order
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	st.matchSnapshot.Store(snapshot)
+}
+
+func (st *RouteShieldStore) pruneExpiredMatchSnapshot(nowUnix int64) *routeShieldMatchSnapshot {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	// A concurrent match or admin update may already have removed the expired shields.
+	if snapshot := st.matchSnapshot.Load(); snapshot == nil || nowUnix < snapshot.nextExpiry {
+		return snapshot
+	}
+	st.pruneExpiredShieldsLocked(nowUnix)
+	st.publishMatchSnapshotLocked()
+	return st.matchSnapshot.Load()
 }
 
 func (st *RouteShieldStore) parseRemoteHash(vals map[string]string, nowUnix int64) (map[string]RouteShield, []string) {
@@ -206,7 +255,7 @@ func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
 			}
 		}
 		st.shields = next
-		st.hasActive.Store(len(next) > 0)
+		st.publishMatchSnapshotLocked()
 	}
 	st.mu.Unlock()
 	if force {
@@ -336,8 +385,11 @@ func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield
 		st.maybeSyncFromValkey(now, true)
 	}
 	st.mu.Lock()
-	st.pruneExpiredLocked(now.Unix())
+	pruned := st.pruneExpiredLocked(now.Unix())
 	if _, exists := st.shields[shield.ID]; !exists && len(st.shields) >= maxRouteShields {
+		if pruned {
+			st.publishMatchSnapshotLocked()
+		}
 		st.mu.Unlock()
 		return RouteShield{}, false, fmt.Errorf("maximum active route shields (%d) reached for policy %q", maxRouteShields, st.policyName)
 	}
@@ -346,7 +398,7 @@ func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield
 	st.shields[shield.ID] = stored
 	delete(st.localDirty, shield.ID)
 	st.syncGen++
-	st.hasActive.Store(true)
+	st.publishMatchSnapshotLocked()
 	st.mu.Unlock()
 
 	dropped := false
@@ -394,7 +446,7 @@ func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (remove
 
 	var deletedIDs []string
 	st.mu.Lock()
-	st.pruneExpiredLocked(now.Unix())
+	pruned := st.pruneExpiredLocked(now.Unix())
 	for k, sh := range st.shields {
 		if cleanID != "" && sh.ID != cleanID {
 			continue
@@ -409,7 +461,9 @@ func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (remove
 	}
 	if removed > 0 {
 		st.syncGen++
-		st.hasActive.Store(len(st.shields) > 0)
+	}
+	if removed > 0 || pruned {
+		st.publishMatchSnapshotLocked()
 	}
 	st.mu.Unlock()
 
@@ -430,7 +484,9 @@ func (st *RouteShieldStore) List(now time.Time) []RouteShield {
 	st.maybeSyncFromValkey(now, false)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.pruneExpiredLocked(now.Unix())
+	if st.pruneExpiredLocked(now.Unix()) {
+		st.publishMatchSnapshotLocked()
+	}
 	out := make([]RouteShield, 0, len(st.shields))
 	for _, sh := range st.shields {
 		cp := sh
@@ -470,11 +526,10 @@ func routeShieldMatchesMethod(sh RouteShield, method string) bool {
 }
 
 func routeShieldMatchesPath(normPath, prefix string) bool {
-	return normPath == prefix || strings.HasPrefix(normPath, prefix+"/")
+	return strings.HasPrefix(normPath, prefix) && (len(normPath) == len(prefix) || normPath[len(prefix)] == '/')
 }
 
-// Match returns the highest-specificity active shield matching (method, normPath), using a
-// lock-free atomic fast path when no shields are active and Valkey is disabled.
+// Match returns the highest-precedence active shield matching (method, normPath).
 func (st *RouteShieldStore) Match(method, normPath string, now time.Time) (RouteShield, bool) {
 	if st == nil || normPath == "" {
 		return RouteShield{}, false
@@ -482,42 +537,25 @@ func (st *RouteShieldStore) Match(method, normPath string, now time.Time) (Route
 	if st.redis != nil && st.redis.Enabled() {
 		st.maybeSyncFromValkey(now, false)
 	}
-	if !st.hasActive.Load() {
+	snapshot := st.matchSnapshot.Load()
+	if snapshot == nil {
 		return RouteShield{}, false
 	}
-	nowUnix := now.Unix()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	var (
-		best    RouteShield
-		matched bool
-	)
-	expiredAny := false
-	for id, sh := range st.shields {
-		if sh.ExpiresAt <= nowUnix {
-			delete(st.shields, id)
-			expiredAny = true
-			continue
-		}
-		if !routeShieldMatchesPath(normPath, sh.PathPrefix) || !routeShieldMatchesMethod(sh, method) {
-			continue
-		}
-		if !matched ||
-			len(sh.PathPrefix) > len(best.PathPrefix) ||
-			(len(sh.PathPrefix) == len(best.PathPrefix) && routeShieldModeRank(sh.Mode) > routeShieldModeRank(best.Mode)) ||
-			(len(sh.PathPrefix) == len(best.PathPrefix) && routeShieldModeRank(sh.Mode) == routeShieldModeRank(best.Mode) && sh.ID < best.ID) {
-			best = sh
-			matched = true
+	if nowUnix := now.Unix(); nowUnix >= snapshot.nextExpiry {
+		snapshot = st.pruneExpiredMatchSnapshot(nowUnix)
+		if snapshot == nil {
+			return RouteShield{}, false
 		}
 	}
-	if expiredAny {
-		st.hasActive.Store(len(st.shields) > 0)
+	for i := range snapshot.shields {
+		sh := &snapshot.shields[i]
+		if routeShieldMatchesPath(normPath, sh.PathPrefix) && routeShieldMatchesMethod(*sh, method) {
+			match := *sh
+			match.Methods = slices.Clone(sh.Methods)
+			return match, true
+		}
 	}
-	if !matched {
-		return RouteShield{}, false
-	}
-	best.Methods = slices.Clone(best.Methods)
-	return best, true
+	return RouteShield{}, false
 }
 
 // SetRouteShield activates or updates a per-route runtime shield on this Server.
