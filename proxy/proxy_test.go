@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func testPolicy(t *testing.T) *processor.PolicySubset {
+func testPolicy(t testing.TB) *processor.PolicySubset {
 	t.Helper()
 	raw := `{
 		"name": "universal-demo",
