@@ -12,6 +12,10 @@ import (
 )
 
 const (
+	// DefenseTelemetrySchemaVersion versions the structured defense, entity-graph, and async
+	// evaluator JSON log contract for downstream SIEM / OCSF / OTel normalization pipelines.
+	DefenseTelemetrySchemaVersion = "1.0"
+
 	actionBlock403 = "block_403"
 	ruleIDAttr     = "defense.rule_id"
 )
@@ -105,6 +109,10 @@ func (s *Server) incSyntheticGraphQLQuery() {
 func (s *Server) incSyntheticMCPCall() {
 	s.stats.SyntheticMCPCalls.Add(1)
 	s.metrics.incDeception("synthetic_mcp")
+}
+
+func (s *Server) incMCPInvalidParams() {
+	s.metrics.incSignal("mcp_invalid_params")
 }
 
 func (s *Server) incSyntheticCloudCall() {
@@ -613,8 +621,9 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	}
 	ruleID := telemetryRuleID(rc, extra)
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 21+len(extra))
+	attrs := make([]slog.Attr, 0, 25+len(extra))
 	attrs = append(attrs,
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
@@ -658,6 +667,17 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 			attrs = append(attrs, slog.String("defense.lure_placement", rc.LurePlacement))
 		}
 	}
+	if rc.KYAVerified {
+		if rc.KYAKeyID != "" {
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(rc.KYAKeyID, 256)))
+		}
+		if rc.KYAPrincipalHash != "" {
+			attrs = append(attrs, slog.String("kya.principal_hash", rc.KYAPrincipalHash))
+		}
+		if rc.KYAScope != "" {
+			attrs = append(attrs, slog.String("kya.scope", sanitizeLogValue(rc.KYAScope, 256)))
+		}
+	}
 	attrs = appendDimensionLogAttrs(attrs, dims)
 	attrs = append(attrs, extra...)
 	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)
@@ -670,15 +690,23 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 21)
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
+	attrs := make([]slog.Attr, 0, 25)
 	attrs = append(attrs,
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.host", sanitizeLogValue(host, 128)),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
 		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
 		slog.String("defense.action", "entity_graph_hold"),
 		slog.String(ruleIDAttr, sanitizeLogValue(reason, 128)),
+		slog.Bool("defense.is_decoy", holdAction == EntityHoldShadow),
+		slog.String("defense.decoy_id", ""),
 		slog.String("defense.entity_hold_action", string(holdAction)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.String("defense.entity_hold_reason", sanitizeLogValue(reason, 256)),
@@ -709,12 +737,25 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 32)
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
+	auditRuleID := ""
+	if rc.EntityHold {
+		auditRuleID = rc.EntityHoldReason
+	}
+	attrs := make([]slog.Attr, 0, 40)
 	attrs = append(attrs,
 		slog.String("event", eventName),
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.host", sanitizeLogValue(host, 128)),
+		slog.Bool("defense.is_decoy", shadowRouted),
+		slog.String("defense.decoy_id", ""),
+		slog.String(ruleIDAttr, sanitizeLogValue(auditRuleID, 128)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.Bool("defense.is_protected", ev.IsProtected),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
@@ -780,6 +821,18 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 			slog.String("defense.ip_intel.category", ev.IPIntelCategory),
 			slog.String("defense.ip_intel.group", ev.IPIntelGroup),
 		)
+	}
+	if ev.KYAVerified {
+		attrs = append(attrs, slog.Bool("kya.verified", true))
+		if ev.KYAKeyID != "" {
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(ev.KYAKeyID, 256)))
+		}
+		if ev.KYAPrincipal != "" {
+			attrs = append(attrs, slog.String("kya.principal_hash", ev.KYAPrincipal))
+		}
+		if ev.KYAScope != "" {
+			attrs = append(attrs, slog.String("kya.scope", sanitizeLogValue(ev.KYAScope, 256)))
+		}
 	}
 	if rc.EntityHold {
 		attrs = append(attrs,
