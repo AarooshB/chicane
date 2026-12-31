@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/manifold-security/chicane/processor"
 )
 
@@ -171,7 +172,7 @@ type genLuresCmd struct {
 	BaseURL          string `name:"base-url" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080; required when --policy is used, optional with --standalone)."`
 	PlantID          string `name:"plant-id" help:"Unique identifier for the host, laptop, or repository where these canary lures will be planted (defaults to web-01 with --standalone)."`
 	Domain           string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
-	Salt             string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
+	Salt             string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT_FILE or EXTPROC_HASH_SALT over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
 	IncludeJS        bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
 	IncludeWeb       bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
 	IncludeQuietHint bool   `name:"include-quiet-hint" help:"Also emit low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt) without overt warning banners."`
@@ -277,7 +278,11 @@ func (c *genLuresCmd) Run(opts *Options) error {
 		}
 		salt := c.Salt
 		if salt == "" {
-			salt = os.Getenv("EXTPROC_HASH_SALT")
+			value, readErr := secretfile.Read("EXTPROC_HASH_SALT")
+			if readErr != nil {
+				return readErr
+			}
+			salt = strings.TrimSpace(value)
 		}
 		pack, err = processor.GenerateLurePack(pol, processor.LurePackOptions{
 			BaseURL:          c.BaseURL,
@@ -341,7 +346,7 @@ type genCanariesCmd struct {
 	RealPath          []string `name:"real-path" help:"Optional real route path(s) to imitate without reading an access log (repeatable)."`
 	Avoid             []string `name:"avoid" help:"Additional path(s) that generated canaries must not collide with (repeatable)."`
 	LeaveOut          []string `name:"leave-out" help:"Sensitive path prefix(es) (e.g. /admin, /internal) excluded from imitation and the public route script."`
-	Secret            string   `name:"secret" help:"Optional >=16-char HMAC seed (defaults to EXTPROC_HASH_SALT env var)."`
+	Secret            string   `name:"secret" help:"Optional >=16-char HMAC seed (defaults to EXTPROC_HASH_SALT_FILE or EXTPROC_HASH_SALT)."`
 	Count             int      `name:"count" default:"6" help:"Number of site-modeled API canary routes to generate (1..24)."`
 	TopLevel          int      `name:"top-level" default:"2" help:"Number of top-level wordlist canary routes not named in the script (0..5)."`
 	ScriptDir         string   `name:"script-dir" default:"/_chunks" help:"Directory prefix for the canary script and fake webpack lazy chunk (kept outside typical /assets static_prefixes)."`
@@ -364,7 +369,11 @@ func (c *genCanariesCmd) Run(opts *Options) error {
 	}
 	secret := strings.TrimSpace(c.Secret)
 	if secret == "" {
-		secret = strings.TrimSpace(os.Getenv("EXTPROC_HASH_SALT"))
+		value, readErr := secretfile.Read("EXTPROC_HASH_SALT")
+		if readErr != nil {
+			return readErr
+		}
+		secret = strings.TrimSpace(value)
 	}
 	if len(c.AccessLog) == 0 && len(c.RealPath) == 0 {
 		return errors.New("specify at least one --access-log or --real-path")
@@ -522,7 +531,7 @@ func (c *scaffoldDecoyCmd) Run(opts *Options) error {
 }
 
 type exportIntelCmd struct {
-	AdminURL      string   `name:"admin-url" default:"http://127.0.0.1:9090" help:"Base admin HTTP URL exposing GET /_extproc/intel (uses EXTPROC_ADMIN_TOKEN env var)."`
+	AdminURL      string   `name:"admin-url" default:"http://127.0.0.1:9090" help:"Base admin HTTP URL exposing GET /_extproc/intel (uses EXTPROC_ADMIN_TOKEN_FILE or EXTPROC_ADMIN_TOKEN)."`
 	FromFile      string   `name:"from-file" help:"Optional JSON snapshot file from /_extproc/intel to convert offline without contacting the admin server."`
 	Format        string   `name:"format" default:"json" help:"Export format: json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, nginx-geo, haproxy, nftables, or txt."`
 	MinConfidence string   `name:"min-confidence" default:"high" help:"Minimum confidence filter: medium or high."`
@@ -678,9 +687,13 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		}
 		body = formatted
 	} else {
-		token := strings.TrimSpace(os.Getenv("EXTPROC_ADMIN_TOKEN"))
+		value, readErr := secretfile.Read("EXTPROC_ADMIN_TOKEN")
+		if readErr != nil {
+			return readErr
+		}
+		token := strings.TrimSpace(value)
 		if token == "" {
-			return errors.New("EXTPROC_ADMIN_TOKEN environment variable is required to query /_extproc/intel")
+			return errors.New("EXTPROC_ADMIN_TOKEN or EXTPROC_ADMIN_TOKEN_FILE is required to query /_extproc/intel")
 		}
 		base, err := url.Parse(strings.TrimSpace(c.AdminURL))
 		if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {

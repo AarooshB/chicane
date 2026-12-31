@@ -28,6 +28,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 	"golang.org/x/time/rate"
@@ -144,13 +145,17 @@ func ParseMode(raw string) (Mode, error) {
 // EXTPROC_KYA_POLICY_KEYS) so signing secrets are never committed to policy files or images.
 // All application crypto is symmetric HMAC-SHA256 + CSPRNG (zero elliptic-curve crypto).
 func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
-	if salt := strings.TrimSpace(os.Getenv("EXTPROC_HASH_SALT")); salt != "" {
+	salt, err := secretfile.Read("EXTPROC_HASH_SALT")
+	if err != nil {
+		return err
+	}
+	if salt = strings.TrimSpace(salt); salt != "" {
 		p.Session.HashSalt = salt
 		p.Session.hashSaltEphemeral = false
 	}
 	if p.Session.HashSalt == "" {
 		if mode != ModeObserve {
-			return fmt.Errorf("EXTPROC_HASH_SALT is required in %s mode", mode)
+			return fmt.Errorf("EXTPROC_HASH_SALT or EXTPROC_HASH_SALT_FILE is required in %s mode", mode)
 		}
 		p.Session.HashSalt = rand.Text()
 		p.Session.hashSaltEphemeral = true
@@ -158,7 +163,7 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 			logger.Warn("EXTPROC_HASH_SALT unset in observe mode; generated ephemeral per-pod salt")
 		}
 	} else if mode != ModeObserve && len(p.Session.HashSalt) < minActiveSaltLen {
-		return fmt.Errorf("EXTPROC_HASH_SALT must be at least %d characters in %s mode", minActiveSaltLen, mode)
+		return fmt.Errorf("EXTPROC_HASH_SALT or EXTPROC_HASH_SALT_FILE must contain at least %d characters in %s mode", minActiveSaltLen, mode)
 	}
 	if err := ValidateWeakSigningSecretAgainstSalt(p, p.Session.HashSalt); err != nil {
 		return err

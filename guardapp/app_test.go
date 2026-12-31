@@ -150,6 +150,19 @@ func TestRunVersionAndKongSubcommands(t *testing.T) {
 		is.Equal(http.StatusOK, recOK.Code)
 		is.Contains(recOK.Body.String(), `"armed_count"`)
 
+		path := filepath.Join(t.TempDir(), "admin-token")
+		must.NoError(os.WriteFile(path, []byte("file-admin-secret-token-0123456789"), 0o600))
+		t.Setenv("EXTPROC_ADMIN_TOKEN", "")
+		t.Setenv("EXTPROC_ADMIN_TOKEN_FILE", path)
+		lis3, srv3, _, _, err := newAdminAndHealthServers(&config.Config{AdminAddr: "127.0.0.1:0"}, router, &ready, slog.New(slog.DiscardHandler))
+		must.NoError(err)
+		t.Cleanup(func() { _ = srv3.Close(); _ = lis3.Close() })
+		fileRequest := httptest.NewRequest(http.MethodGet, "/_extproc/canaries", nil)
+		fileRequest.Header.Set("Authorization", "Bearer file-admin-secret-token-0123456789")
+		fileResponse := httptest.NewRecorder()
+		srv3.Handler.ServeHTTP(fileResponse, fileRequest)
+		is.Equal(http.StatusOK, fileResponse.Code)
+
 		var covOut bytes.Buffer
 		must.NoError((&auditCoverageCmd{MinPercent: 100, Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &covOut}))
 		must.ErrorContains((&auditCoverageCmd{MinPercent: 101, Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &covOut}), "0..100")
@@ -523,6 +536,16 @@ decoys:
 		out.Reset()
 		must.NoError(Run([]string{"validate-policy", polPath}, &out, Options{}))
 		is.Contains(out.String(), `OK: policy "weak-jwt-salt-collision"`)
+
+		saltPath := filepath.Join(t.TempDir(), "salt")
+		must.NoError(os.WriteFile(saltPath, []byte("collide-with-env-salt-secret-0123"), 0o600))
+		t.Setenv("EXTPROC_HASH_SALT", "")
+		t.Setenv("EXTPROC_HASH_SALT_FILE", saltPath)
+		out.Reset()
+		must.ErrorContains(Run([]string{"validate-policy", polPath}, &out, Options{}), "weak_signing_secret")
+		t.Setenv("EXTPROC_HASH_SALT", "distinct-strong-env-salt-0123456789abcdef")
+		out.Reset()
+		must.ErrorContains(Run([]string{"validate-policy", polPath}, &out, Options{}), "cannot both be set")
 	})
 
 	t.Run("gen-lures --format web emits provenance-tagged robots, HTML, and 403-hop snippets", func(t *testing.T) {

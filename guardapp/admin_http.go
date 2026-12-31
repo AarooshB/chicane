@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/manifold-security/chicane/processor"
 )
 
@@ -52,6 +53,11 @@ func newAdminAndHealthServers(
 	ready *atomic.Bool,
 	logger *slog.Logger,
 ) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
+	adminToken, err := secretfile.Read("EXTPROC_ADMIN_TOKEN")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	adminToken = strings.TrimSpace(adminToken)
 	adminLis, err := net.Listen("tcp", cfg.AdminAddr)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("listen admin %q: %w", cfg.AdminAddr, err)
@@ -89,7 +95,6 @@ func newAdminAndHealthServers(
 			logger.Warn("write extproc stats response failed", "err", err)
 		}
 	})
-	adminToken := strings.TrimSpace(os.Getenv("EXTPROC_ADMIN_TOKEN"))
 	var adminTokenSum [sha256.Size]byte
 	if adminToken != "" {
 		adminTokenSum = sha256.Sum256([]byte(adminToken))
@@ -100,7 +105,7 @@ func newAdminAndHealthServers(
 		if adminToken == "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = fmt.Fprintf(w, `{"error":%q,"message":"Set EXTPROC_ADMIN_TOKEN to authorize %s."}`, disabledCode, endpointPath)
+			_, _ = fmt.Fprintf(w, `{"error":%q,"message":"Set EXTPROC_ADMIN_TOKEN or EXTPROC_ADMIN_TOKEN_FILE to authorize %s."}`, disabledCode, endpointPath)
 			return false
 		}
 		authz := strings.TrimSpace(r.Header.Get("Authorization"))
