@@ -24,6 +24,34 @@ import (
 
 const defaultUpstreamTimeout = 55 * time.Second
 
+const (
+	// Match httputil.ReverseProxy's default response copy size.
+	responseCopyBufferSize = 32 << 10
+	maxIdleResponseBuffers = 16
+)
+
+// responseBufferPool caps idle scratch space at 512 KiB per handler. When all
+// buffers are in use, another response can allocate its own without waiting.
+type responseBufferPool chan []byte
+
+func (p responseBufferPool) Get() []byte {
+	select {
+	case buf := <-p:
+		return buf
+	default:
+		return make([]byte, responseCopyBufferSize)
+	}
+}
+
+func (p responseBufferPool) Put(buf []byte) {
+	// The buffer can contain private response data, including a previous chunk.
+	clear(buf)
+	select {
+	case p <- buf:
+	default:
+	}
+}
+
 type evalContextKey struct{}
 
 type evalState struct {
@@ -221,7 +249,8 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 
 	target := url.URL{Scheme: upstream.Scheme, Host: upstream.Host}
 	rp := &httputil.ReverseProxy{
-		Transport: requestBindingTransport{base: transport},
+		Transport:  requestBindingTransport{base: transport},
+		BufferPool: make(responseBufferPool, maxIdleResponseBuffers),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// A rule on "x-debug-token" does not match "x_debug_token", so the origin must not
 			// get that spelling either. Rules still see it and can match it by its own name.
