@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -48,6 +49,39 @@ var (
 		"/metadata/identity/oauth2/token",
 		"/opc/v1/instance",
 		"/opc/v2/instance",
+	}
+
+	// digitalOceanMetadataScalarLeaves lists documented DigitalOcean IMDS v1 scalar endpoints
+	// matched strictly without arbitrary descendants (so e.g. /metadata/v1/hostname/history is not
+	// falsely flagged on an unrelated internal service).
+	digitalOceanMetadataScalarLeaves = []string{
+		"id",
+		"hostname",
+		"user-data",
+		"vendor-data",
+		"region",
+	}
+
+	// digitalOceanMetadataTreeLeaves lists documented DigitalOcean IMDS v1 subtree endpoints that
+	// legitimately expose nested paths (e.g. /metadata/v1/interfaces/public/0/ipv4/address).
+	digitalOceanMetadataTreeLeaves = []string{
+		"public-keys",
+		"interfaces",
+		"dns",
+		"floating_ip",
+		"reserved_ip",
+		"tags",
+	}
+
+	// openStackMetadataLeaves lists documented OpenStack IMDS resources under
+	// /openstack/latest or /openstack/YYYY-MM-DD.
+	openStackMetadataLeaves = []string{
+		"meta_data.json",
+		"user_data",
+		"network_data.json",
+		"vendor_data.json",
+		"vendor_data2.json",
+		"password",
 	}
 
 	internalHostSuffixes = []string{
@@ -610,6 +644,66 @@ func isCloudMetadataPath(escapedPath string) bool {
 	clean := strings.ToLower(stdpath.Clean(p))
 	for _, prefix := range cloudMetadataPathPrefixes {
 		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return isVersionedCloudMetadataPath(clean)
+}
+
+func isISODateSegment(seg string) bool {
+	if len(seg) != len(time.DateOnly) {
+		return false
+	}
+	parsed, err := time.Parse(time.DateOnly, seg)
+	if err != nil {
+		return false
+	}
+	return parsed.Year() >= 1990 && parsed.Year() <= 2100
+}
+
+// isVersionedCloudMetadataPath matches documented DigitalOcean IMDS v1 leaves
+// (/metadata/v1, /metadata/v1/<leaf>), dated/versioned AWS EC2 IMDS paths (e.g. /1.0/meta-data,
+// /2009-04-04/meta-data, /2021-03-23/dynamic/instance-identity), and OpenStack IMDS paths
+// (/openstack/latest/<resource>, /openstack/YYYY-MM-DD/<resource>) on already-classified
+// internal hosts without matching unrelated internal routes such as /metadata/v1/schemas or
+// /openstack/2026-01-15/invoices.
+func isVersionedCloudMetadataPath(clean string) bool {
+	if clean == "/metadata/v1" || clean == "/metadata/v1.json" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(clean, "/metadata/v1/"); ok {
+		if slices.Contains(digitalOceanMetadataScalarLeaves, rest) {
+			return true
+		}
+		leaf, _, _ := strings.Cut(rest, "/")
+		return slices.Contains(digitalOceanMetadataTreeLeaves, leaf)
+	}
+	trimmed := strings.TrimPrefix(clean, "/")
+	seg, rest, hasRest := strings.Cut(trimmed, "/")
+	if !hasRest || seg == "" || rest == "" {
+		return false
+	}
+	if seg == "openstack" {
+		verSeg, subRest, hasSub := strings.Cut(rest, "/")
+		if verSeg != "latest" && !isISODateSegment(verSeg) {
+			return false
+		}
+		if !hasSub || subRest == "" {
+			return true
+		}
+		if subRest == "content" || strings.HasPrefix(subRest, "content/") {
+			return true
+		}
+		return slices.Contains(openStackMetadataLeaves, subRest)
+	}
+	if seg != "1.0" && !isISODateSegment(seg) {
+		return false
+	}
+	if rest == "user-data" {
+		return true
+	}
+	for _, suffix := range [...]string{"meta-data", "dynamic/instance-identity"} {
+		if rest == suffix || strings.HasPrefix(rest, suffix+"/") {
 			return true
 		}
 	}

@@ -14,9 +14,9 @@ import (
 
 const (
 	maxMultipartInspectParts     = 16
-	maxMultipartMagicPeekBytes   = 512
+	maxMultipartMagicPeekBytes   = 4096
 	maxMultipartFilenameLogLen   = 96
-	maxStructuredBase64PeekChars = 768
+	maxStructuredBase64PeekChars = 5464
 )
 
 var (
@@ -25,19 +25,21 @@ var (
 	executableUploadExtensions = map[string]struct{}{
 		"ashx": {}, "aspx": {}, "asmx": {}, "asp": {}, "asax": {}, "ascx": {},
 		"svc": {}, "cshtml": {}, "soap": {},
-		"php": {}, "phtml": {}, "php3": {}, "php4": {}, "php5": {}, "phar": {},
-		"jsp": {}, "jspx": {}, "cgi": {}, "pl": {}, "sh": {}, "bat": {}, "cmd": {},
+		"php": {}, "phtml": {}, "pht": {}, "phtm": {}, "php3": {}, "php4": {}, "php5": {}, "php7": {}, "php8": {}, "phps": {}, "phar": {},
+		"jsp": {}, "jspx": {}, "shtml": {}, "cgi": {}, "pl": {}, "py": {}, "rb": {},
+		"sh": {}, "bash": {}, "zsh": {}, "bat": {}, "cmd": {},
 		"ps1": {}, "exe": {}, "dll": {}, "com": {}, "msi": {}, "vbs": {}, "hta": {},
+		"war": {}, "jar": {},
 		"config": {}, "htaccess": {},
 	}
 
 	// doubleExtScriptExtensions matches unmistakable server-side script extensions embedded before
 	// a benign document extension (e.g. shell.php.pdf, handler.aspx.png), excluding extensions
-	// such as .com/.pl/.sh that can legitimately appear in middle labels (e.g. example.com.pdf).
+	// such as .com/.pl/.sh/.py/.rb that can legitimately appear in middle labels (e.g. example.com.pdf).
 	doubleExtScriptExtensions = map[string]struct{}{
 		"ashx": {}, "aspx": {}, "asmx": {}, "asp": {},
-		"php": {}, "phtml": {}, "php3": {}, "php4": {}, "php5": {}, "phar": {},
-		"jsp": {}, "jspx": {},
+		"php": {}, "phtml": {}, "pht": {}, "phtm": {}, "php3": {}, "php4": {}, "php5": {}, "php7": {}, "php8": {}, "phps": {}, "phar": {},
+		"jsp": {}, "jspx": {}, "shtml": {},
 	}
 
 	// benignDocumentExtensions lists upload extensions where an executable or server-script magic
@@ -300,23 +302,10 @@ type multipartUploadInfo struct {
 	reason      string
 }
 
-func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool) {
-	if rawName == "" {
+func checkUploadFilenameBase(base string) (reason string, suspicious bool) {
+	if base == "" {
 		return "", false
 	}
-	low := strings.ToLower(rawName)
-	if rawName == ".." ||
-		strings.ContainsAny(rawName, `/\`) ||
-		strings.ContainsRune(rawName, '\x00') ||
-		strings.Contains(low, "%00") ||
-		strings.Contains(low, "%2f") ||
-		strings.Contains(low, "%5c") ||
-		strings.HasSuffix(rawName, ";") ||
-		strings.HasSuffix(rawName, " ") ||
-		strings.HasSuffix(rawName, "\t") {
-		return "filename_traversal_or_parser_trick", true
-	}
-	base := strings.TrimSpace(low)
 	if base == "web.config" || base == ".htaccess" {
 		return "executable_extension", true
 	}
@@ -341,6 +330,113 @@ func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool)
 		}
 	}
 	return "", false
+}
+
+func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool) {
+	if rawName == "" {
+		return "", false
+	}
+	low := strings.ToLower(rawName)
+	if rawName == ".." ||
+		strings.ContainsAny(rawName, `/\`) ||
+		strings.ContainsRune(rawName, '\x00') ||
+		strings.Contains(low, "%00") ||
+		strings.Contains(low, "%2f") ||
+		strings.Contains(low, "%5c") ||
+		strings.HasSuffix(rawName, ";") ||
+		strings.HasSuffix(rawName, " ") ||
+		strings.HasSuffix(rawName, "\t") {
+		return "filename_traversal_or_parser_trick", true
+	}
+	base := strings.TrimSpace(low)
+	// Catch IIS/Apache embedded semicolon parameter tricks (e.g. shell.php;1.jpg, handler.asp;.png)
+	// without flagging benign filenames such as notes;2026.txt.
+	if before, _, hasSemi := strings.Cut(base, ";"); hasSemi {
+		cleanedBefore := strings.TrimRight(strings.TrimSpace(before), ".")
+		if _, bad := checkUploadFilenameBase(cleanedBefore); bad {
+			return "filename_traversal_or_parser_trick", true
+		}
+	}
+	// Catch trailing-dot parser tricks on executable filenames (e.g. shell.php., web.config..).
+	if strings.HasSuffix(base, ".") {
+		trimmedDots := strings.TrimRight(base, ".")
+		if _, bad := checkUploadFilenameBase(trimmedDots); bad {
+			return "filename_traversal_or_parser_trick", true
+		}
+	}
+	return checkUploadFilenameBase(base)
+}
+
+func shouldInspectUploadMagic(rawName string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawName))
+	if low == "" {
+		return false
+	}
+	dot := strings.LastIndexByte(low, '.')
+	if dot < 0 || dot+1 >= len(low) {
+		// Extensionless uploads (e.g. f_txt, payload) and trailing-dot filenames still undergo
+		// executable/polyglot script magic inspection.
+		return true
+	}
+	_, isDoc := benignDocumentExtensions[low[dot+1:]]
+	return isDoc
+}
+
+func hasPolyglotImageHeader(head []byte) bool {
+	if len(head) >= 6 && (bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a"))) {
+		return true
+	}
+	if len(head) >= 8 && bytes.Equal(head[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return true
+	}
+	if len(head) >= 3 && head[0] == 0xff && head[1] == 0xd8 && head[2] == 0xff {
+		return true
+	}
+	if len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
+		return true
+	}
+	return false
+}
+
+// hasEmbeddedServerScriptMarker detects server-side script tags embedded after a recognized
+// raster-image magic header (polyglot uploads such as `GIF89a; <?php ...`). Restricting embedded
+// mid-file detection to raster image formats avoids false positives on plain-text or PDF
+// tutorials containing literal PHP/ASP examples (leading offset-0 script markers remain caught
+// on all inspected formats by hasExecutableOrScriptMagic).
+func hasEmbeddedServerScriptMarker(head []byte) bool {
+	if len(head) < 8 || !hasPolyglotImageHeader(head) {
+		return false
+	}
+	low := bytes.ToLower(head)
+	// Polyglot PHP tag (`<?php` followed by whitespace, `/`, or `(`).
+	off := 0
+	for off < len(low) {
+		idx := bytes.Index(low[off:], []byte("<?php"))
+		if idx < 0 {
+			break
+		}
+		after := off + idx + 5
+		if after < len(low) {
+			c := low[after]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '(' {
+				return true
+			}
+		}
+		off = after
+	}
+	// Polyglot PHP short-echo tag (`<?= ... ?>`) requiring a closing tag in the inspected window.
+	if _, after, ok := bytes.Cut(head, []byte("<?=")); ok {
+		if bytes.Contains(after, []byte("?>")) {
+			return true
+		}
+	}
+	// Polyglot ASP/JSP directive (`<%@ ... %>`) requiring a closing tag in the inspected window.
+	if _, after, ok := bytes.Cut(head, []byte("<%@")); ok {
+		if bytes.Contains(after, []byte("%>")) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasExecutableOrScriptMagic(head []byte) bool {
@@ -373,11 +469,22 @@ func hasExecutableOrScriptMagic(head []byte) bool {
 	if len(trimmed) < 2 {
 		return false
 	}
-	if bytes.HasPrefix(trimmed, []byte("#!")) || bytes.HasPrefix(trimmed, []byte("<%@")) || bytes.HasPrefix(trimmed, []byte("<?=")) {
+	// Match Unix interpreter shebangs (`#!/...` or `#! /...`) without flagging binary audio
+	// formats such as AMR (`#!AMR\n`) or AMR-WB (`#!AMR-WB\n`).
+	if bytes.HasPrefix(trimmed, []byte("#!")) {
+		rest := bytes.TrimLeft(trimmed[2:], " \t")
+		if len(rest) > 0 && rest[0] == '/' {
+			return true
+		}
+	}
+	if bytes.HasPrefix(trimmed, []byte("<%@")) || bytes.HasPrefix(trimmed, []byte("<?=")) {
 		return true
 	}
 	low := bytes.ToLower(trimmed)
-	return bytes.HasPrefix(low, []byte("<?php"))
+	if bytes.HasPrefix(low, []byte("<?php")) {
+		return true
+	}
+	return hasEmbeddedServerScriptMarker(head)
 }
 
 // isStructuredUploadContentType aligns with parseInspectableBody's lenient media-type extraction
@@ -444,7 +551,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	}
 	hasPayload := hasStructuredUploadPayloadField(bodyMap)
 	var out multipartUploadInfo
-	hasBenignDocExt := false
+	inspectMagic := false
 	for _, rawFilename := range rawFilenames {
 		if len(out.filenames) < maxMultipartInspectParts {
 			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
@@ -456,16 +563,11 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 				out.reason = reason
 			}
 		}
-		if !hasBenignDocExt {
-			low := strings.ToLower(strings.TrimSpace(rawFilename))
-			if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
-				if _, isDoc := benignDocumentExtensions[low[dot+1:]]; isDoc {
-					hasBenignDocExt = true
-				}
-			}
+		if !inspectMagic && shouldInspectUploadMagic(rawFilename) {
+			inspectMagic = true
 		}
 	}
-	if out.suspicious || !hasBenignDocExt || !hasPayload {
+	if out.suspicious || !inspectMagic || !hasPayload {
 		return out
 	}
 	var rawContents []string
@@ -577,16 +679,11 @@ func inspectMultipartUpload(contentType string, raw []byte) multipartUploadInfo 
 				out.reason = reason
 			}
 		}
-		if !out.suspicious {
-			low := strings.ToLower(strings.TrimSpace(rawFilename))
-			if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
-				if _, isDoc := benignDocumentExtensions[low[dot+1:]]; isDoc {
-					n, _ := io.ReadFull(part, headBuf[:])
-					if n > 0 && hasExecutableOrScriptMagic(headBuf[:n]) {
-						out.suspicious = true
-						out.reason = "magic_mismatch"
-					}
-				}
+		if !out.suspicious && shouldInspectUploadMagic(rawFilename) {
+			n, _ := io.ReadFull(part, headBuf[:])
+			if n > 0 && hasExecutableOrScriptMagic(headBuf[:n]) {
+				out.suspicious = true
+				out.reason = "magic_mismatch"
 			}
 		}
 		_ = part.Close()
