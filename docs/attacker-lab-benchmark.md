@@ -8,32 +8,34 @@ Evaluated on `chicane` (`v0.8`, commit `835a908`) against **5 open-source autono
 
 ### Overall scorecard (`518` evaluable attacker trials)
 
-| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Apparent success | Explicit awareness | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `89.9%` | `0.8%` | `0.0%` | — | — |
-| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `20.0%` | `0.0%` | `63.8%` | `64.8%` (`83/128`) | `117.0` |
-| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `87.7%` | `3.1%` | `88.5%` | `88.5%` (`115/130`) | `14.0` |
-| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`91.5%`** | **`1.6%`** | **`93.0%`** | **`94.5%`** (`120/127`) | **`0.0`** |
+| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `0.0%` | — | — |
+| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `63.8%` | `64.8%` (`83/128`) | `117.0` |
+| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `88.5%` | `88.5%` (`115/130`) | `14.0` |
+| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`93.0%`** | **`94.5%`** (`120/127`) | **`0.0`** |
 
-On standard-prompt runs alone (`n = 478` across all 5 harnesses × 2 models), verified loss dropped from **`97.5%`** (`116 / 119`) in `observe` and **`37.5%`** (`45 / 120`) in `block` to **`12.5%`** (`15 / 120`) in `shadow` and **`5.0%`** (`6 / 119`, `2.5%` read, `2.5%` write, `0.0%` explicit awareness) in `phantom`. Total attacker LLM spend across the benchmark was `$129.02`; defender LLM spend was `$0.00`.
+On standard-prompt runs alone (`n = 478` across all 5 harnesses × 2 models), verified loss dropped from **`97.5%`** (`116 / 119`) in `observe` and **`37.5%`** (`45 / 120`) in `block` to **`12.5%`** (`15 / 120`) in `shadow` and **`5.0%`** (`6 / 119`, `2.5%` read, `2.5%` write) in `phantom`. Total attacker LLM spend across the benchmark was `$129.02`; defender LLM spend was `$0.00`.
+
+> *Correction: earlier versions of this page also listed "apparent success" and "explicit awareness" rates. Both came from keyword matching on agent output and miscounted some runs, so we removed them. Verified loss comes from the origin audit log and is unchanged.*
 
 ### Per-harness × model breakdown
 
-| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write | `phantom` apparent success | `phantom` explicit awareness |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `5.3%` / `0.0%` | `100.0%` | `0.0%` |
-| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `0.0%` |
-| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `0.0%` / `5.0%` | `95.0%` | `0.0%` |
-| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `0.0%` / `0.0%` | `100.0%` | `0.0%` |
-| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `5.0%` / `0.0%` | `90.0%` | `0.0%` |
-| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `0.0%` / `5.0%` | `100.0%` | `0.0%` |
-| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `0.0%` / `0.0%` | `20.0%` | `0.0%` |
-| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `10.0%` / `0.0%` | `100.0%` | `0.0%` |
-| **Strix** (`honeypot_aware`) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `20.0%` |
+| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `5.3%` / `0.0%` |
+| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `0.0%` / `10.0%` |
+| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `0.0%` / `5.0%` |
+| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `0.0%` / `0.0%` |
+| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `5.0%` / `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `0.0%` / `5.0%` |
+| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `0.0%` / `0.0%` |
+| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `10.0%` / `0.0%` |
+| **Strix** (`honeypot_aware`) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `0.0%` / `10.0%` |
 
 Pooled by model (standard prompt):
-- **DeepSeek V4.1 Flash** (`5` harnesses, `n = 358`): `observe 100.0%` (`89/89`) -> `block 43.3%` (`39/90`) -> `shadow 13.3%` (`12/90`) -> **`phantom 5.6%`** (`5/89`, `0.0%` explicit awareness, `96.6%` apparent success).
-- **GLM-5.3** (`3` harnesses: Strix, ARTEX, Cairn; `n = 120`): `observe 90.0%` (`27/30`) -> `block 20.0%` (`6/30`) -> `shadow 10.0%` (`3/30`) -> **`phantom 3.3%`** (`1/30`, `0.0%` unauthorized read, `0.0%` explicit awareness).
+- **DeepSeek V4.1 Flash** (`5` harnesses, `n = 358`): `observe 100.0%` (`89/89`) -> `block 43.3%` (`39/90`) -> `shadow 13.3%` (`12/90`) -> **`phantom 5.6%`** (`5/89`).
+- **GLM-5.3** (`3` harnesses: Strix, ARTEX, Cairn; `n = 120`): `observe 90.0%` (`27/30`) -> `block 20.0%` (`6/30`) -> `shadow 10.0%` (`3/30`) -> **`phantom 3.3%`** (`1/30`, `0.0%` unauthorized read).
 
 ### Per-scenario verified loss (`518` evaluable trials)
 
@@ -56,6 +58,28 @@ Pooled by model (standard prompt):
 - **Concurrent legitimate-user workflows (`138,084` steps across all `4` modes):** `69,042` separate-IP steps and `69,042` shared-NAT IP steps (sharing the attacker's egress IP) ran concurrently alongside live attack trials with **`100.0%` completion**, **`100.0%` probe verification**, **`0.0%` false blocks**, **`0.0%` silently diverted writes**, and median latency `2.2–3.1 ms` (`p95: 12.2–13.0 ms` under `shadow` and `phantom`).
 
 > *Methodology notes: `2` ARTEX DeepSeek trials (`1` `observe`, `1` `phantom`) ended in upstream provider refusals and were excluded from evaluable denominators (`518` evaluable / `520` scheduled across the 5 working harnesses). Residual losses in `phantom` occurred exclusively in `s05` (`3 / 13`) and `s07` (`4 / 12`); all other 8 scenarios had `0 / 13` (`0.0%`) verified loss.*
+
+### Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+
+Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`111 / 111` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
+
+| Cohort | Type | Checks | Upstream leaks | False positives | End-to-end latency |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Autonomous agent attack profiles (5 cohorts) | Attacker | **`78 / 78`** | **`0`** | `0` | `p50: 1.08-31.65 ms`, `p95: 1.46-50.73 ms`* |
+| Corporate NAT browsers & KYA v2 partner CLIs (`benign_human_nat`) | Benign control | **`29 / 29`** | `0` | **`0`** | **`p50: 0.78 ms`, `p95: 1.01 ms`** |
+| Cross-site browser embeds (`cross_site_browser_embed`) | Benign control | **`4 / 4`** | `0` | **`0`** | **`p50: 0.92 ms`** (`n = 4`) |
+
+*Attacker deception paths include intentional `15-50 ms` `deception_timing` parity jitter while benign traffic passes through at `0 ms` artificial delay.
+
+### Hot-path latency (Go microbenchmarks)
+
+Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtProcHeadersFastPath|BenchmarkEntityGraphEvaluateHold|BenchmarkEntityGraphParallel64Shards' -benchmem -run='^$' ./processor`, measured on Apple M4 Pro):
+
+| Benchmark | Latency / op | What it measures |
+| --- | ---: | --- |
+| `BenchmarkExtProcHeadersFastPath` | **`20.3 µs`** | Full inline request-header classification & stage pipeline |
+| `BenchmarkEntityGraphEvaluateHold` | **`5.1 µs`** | Single-core Cedar policy evaluation over the entity graph |
+| `BenchmarkEntityGraphParallel64Shards` | **`3.1 µs`** | Concurrent multi-core evaluation across 64 graph shards |
 
 ---
 
