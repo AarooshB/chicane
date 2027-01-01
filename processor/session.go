@@ -120,7 +120,17 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		declaredOffensiveHarness = "openhack"
 	}
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
+	if rc.WireUAMismatch != "" {
+		anomalies.wireUAMismatch = true
+	}
 	attestedJA4 := s.attestedSwarmJA4(rc)
+	if attestedJA4 != "" && s.payloadCampaign != nil {
+		if cIP := s.clientIPForContext(rc); cIP != "" {
+			if exactIPHash := s.HashExactIPForDecision(cIP); exactIPHash != "" {
+				s.payloadCampaign.RecordIPJA4(exactIPHash, s.HashJA4ForDecision(attestedJA4), time.Now())
+			}
+		}
+	}
 	ja4Sig := ja4StackSignature(attestedJA4)
 	uaFamBit := classifyUAFamily(ua)
 	ipMultiToolTriggered := false
@@ -838,6 +848,12 @@ func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP st
 }
 
 func (s *Server) sessionHashForContext(rc *RequestContext) (string, bool) {
+	if rc != nil && rc.RelaySessionKey != "" {
+		// Isolate relayed sessions in their own HMAC domain ("sess:relay"), but leave
+		// SessionCookieBound false because site+IP relay keys are not per-visitor cookies
+		// and must not qualify for cookie-only NAT-sensitive enforcement.
+		return s.hmacTag("sess:relay", rc.RelaySessionKey), false
+	}
 	return s.sessionHashFromCookieOrIP(rc.Headers, rc.ClientIP, rc.ClientIPResolved)
 }
 

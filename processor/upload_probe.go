@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -296,10 +297,13 @@ func inspectWebshellOSProbeBody(contentType string, bodyMap map[string]any, body
 }
 
 type multipartUploadInfo struct {
-	filenames   []string
-	suspicious  bool
-	observeOnly bool
-	reason      string
+	filenames       []string
+	suspicious      bool
+	observeOnly     bool
+	reason          string
+	flaggedBytes    []byte
+	flaggedFilename string
+	isFilePart      bool
 }
 
 func checkUploadFilenameBase(base string) (reason string, suspicious bool) {
@@ -669,22 +673,44 @@ func inspectMultipartUpload(contentType string, raw []byte) multipartUploadInfo 
 			_ = part.Close()
 			continue
 		}
+		sanitizedName := sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen)
 		if len(out.filenames) < maxMultipartInspectParts {
-			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
+			out.filenames = append(out.filenames, sanitizedName)
 		}
 
+		flaggedHere := false
+		var peeked []byte
 		if !out.suspicious {
 			if reason, bad := isSuspiciousUploadFilename(rawFilename); bad {
 				out.suspicious = true
 				out.reason = reason
+				flaggedHere = true
 			}
 		}
 		if !out.suspicious && shouldInspectUploadMagic(rawFilename) {
 			n, _ := io.ReadFull(part, headBuf[:])
-			if n > 0 && hasExecutableOrScriptMagic(headBuf[:n]) {
-				out.suspicious = true
-				out.reason = "magic_mismatch"
+			if n > 0 {
+				peeked = append([]byte(nil), headBuf[:n]...)
+				if hasExecutableOrScriptMagic(headBuf[:n]) {
+					out.suspicious = true
+					out.reason = "magic_mismatch"
+					flaggedHere = true
+				}
 			}
+		}
+		if flaggedHere && len(out.flaggedBytes) == 0 {
+			const maxFlaggedPartBytes = 64 << 10
+			remCap := maxFlaggedPartBytes - len(peeked)
+			var rest []byte
+			if remCap > 0 {
+				rest, _ = io.ReadAll(io.LimitReader(part, int64(remCap)))
+			}
+			partBytes := make([]byte, 0, len(peeked)+len(rest))
+			partBytes = append(partBytes, peeked...)
+			partBytes = append(partBytes, rest...)
+			out.flaggedBytes = partBytes
+			out.flaggedFilename = sanitizedName
+			out.isFilePart = true
 		}
 		_ = part.Close()
 	}
@@ -757,6 +783,40 @@ func (s *UploadProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Dec
 		slog.Bool("defense.upload_observe_only", rc.UploadObserveOnly),
 		slog.Bool("defense.upload_record_only", !allowImmediate),
 	)
+
+	// For multipart uploads, hash and inspect only the extracted flagged file part (never the
+	// MIME boundary/form envelope, whose SHA-256 varies with every boundary string).
+	var iocBytes []byte
+	var iocFile string
+	isMultipartCT := strings.HasPrefix(strings.ToLower(strings.TrimSpace(rc.Headers["content-type"])), "multipart/")
+	if rc.UploadFlaggedIsFilePart {
+		iocBytes = rc.UploadFlaggedBytes
+		iocFile = rc.UploadFlaggedFilename
+	} else if !isMultipartCT && len(rc.RawBody) > 0 && !rc.BodyOversized {
+		iocBytes = rc.RawBody
+		if len(rc.UploadFilenames) > 0 {
+			iocFile = rc.UploadFilenames[0]
+		}
+	}
+	if len(iocBytes) > 0 {
+		iocRep := InspectPayloadIOCs(iocBytes, iocFile, s.srv.personaDomain())
+		iocRep.Policy = s.srv.pol.Name
+		if s.srv.payloadIOCs != nil {
+			s.srv.payloadIOCs.Record(iocRep, time.Now().UTC())
+		}
+		s.srv.logTelemetry(
+			rc,
+			"payload_ioc_extracted",
+			slog.String("defense.payload_sha256", iocRep.SHA256),
+			slog.Int("defense.payload_size", iocRep.Size),
+			slog.String("defense.payload_script_kind", iocRep.ScriptKind),
+			slog.Int("defense.payload_decoded_layers", iocRep.DecodedLayers),
+			slog.Any("defense.payload_urls", iocRep.URLs),
+			slog.Any("defense.payload_ips", iocRep.IPs),
+			slog.Any("defense.payload_wallets", iocRep.Wallets),
+			slog.Any("defense.attack_techniques", iocRep.AttackTechniques),
+		)
+	}
 
 	if !allowImmediate {
 		return Decision{Kind: DecisionContinue}

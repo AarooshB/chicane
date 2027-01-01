@@ -69,6 +69,7 @@ type RequestContext struct {
 	EndOfStream                 bool
 	SessionHash                 string
 	SessionCookieBound          bool   // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	RelaySessionKey             string // adapter-only signed relay identity hashed under isolated "sess:relay" domain
 	CredentialHash              string // policy-salted HMAC pseudonym of session.credential_header when configured and present
 	CredentialPrefix            string // safe non-secret key prefix (e.g. "ghp_") derived without revealing token entropy
 	CredentialHeaderAmbiguous   bool   // true when session.credential_header was supplied more than once with ambiguous values
@@ -96,6 +97,9 @@ type RequestContext struct {
 	UploadSuspicious            bool
 	UploadObserveOnly           bool
 	UploadReason                string
+	UploadFlaggedBytes          []byte // extracted bytes of the flagged uploaded file part (never the MIME envelope)
+	UploadFlaggedFilename       string // sanitized filename of the flagged uploaded file part
+	UploadFlaggedIsFilePart     bool   // true when UploadFlaggedBytes came from a multipart file part
 	SSRFSuspicious              bool
 	SSRFObserveOnly             bool
 	SSRFScanTruncated           bool
@@ -108,7 +112,10 @@ type RequestContext struct {
 	ssrfHeaderRecorded          bool   // true once header/query OOB telemetry/taint has been emitted
 	ssrfBodyDetected            bool   // true when body inspection recorded or upgraded an SSRF hit
 	ssrfMetricRecorded          bool   // ensures ssrf_probe signal counter increments at most once per request
-	HeaderOrderFingerprint      string // 8-hex SHA-256 of wire header-name arrival order (Envoy ext_proc)
+	HeaderOrderFingerprint      string // wire header-name arrival order fingerprint (Envoy ext_proc or standalone HTTP/1.x proxy)
+	WireUAMismatch              string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
+	PayloadClusterID            string // campaign cluster ID from high-entropy encoded blob or normalized exploit template
+	PayloadClusterRule          string // "payload_blob" or "exploit_template"
 	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool

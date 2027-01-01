@@ -419,6 +419,17 @@ func pruneAndInsertBurst(burst map[string]time.Time, ipHash string, now, cutoff 
 // and escalates ja4Hash when >= minDistinctIPs distinct IPs trigger within WindowSeconds while
 // passing warmup, commonality, and hourly-cap safety gates.
 func (t *ja4CampaignTracker) RecordTainted(ja4Hash, ipHash string, now time.Time) ja4CampaignDecision {
+	return t.recordTainted(ja4Hash, ipHash, now, false)
+}
+
+// RecordTaintedWithoutEscalation revokes clean sightings and active regular exemptions for
+// (ja4Hash, ipHash) without counting ipHash toward an IP-level JA4 campaign escalation vote
+// (used for shared CGNAT/corporate NAT exits with >= 6 distinct TLS JA4 clients).
+func (t *ja4CampaignTracker) RecordTaintedWithoutEscalation(ja4Hash, ipHash string, now time.Time) {
+	_ = t.recordTainted(ja4Hash, ipHash, now, true)
+}
+
+func (t *ja4CampaignTracker) recordTainted(ja4Hash, ipHash string, now time.Time, skipEscalation bool) ja4CampaignDecision {
 	if t == nil || ja4Hash == "" || ipHash == "" {
 		return ja4CampaignDecision{}
 	}
@@ -435,6 +446,9 @@ func (t *ja4CampaignTracker) RecordTainted(ja4Hash, ipHash string, now time.Time
 	}
 	if camp, hasActive := t.active[ja4Hash]; hasActive && camp.frozenRegulars != nil {
 		delete(camp.frozenRegulars, ipHash)
+	}
+	if skipEscalation {
+		return ja4CampaignDecision{}
 	}
 	if now.Before(st.quietUntil) || now.Before(st.escalatedUntil) {
 		return ja4CampaignDecision{}
@@ -655,6 +669,13 @@ func (s *Server) recordJA4CampaignTaint(rc *RequestContext, now time.Time) {
 		return
 	}
 	ja4Hash := s.HashJA4ForDecision(ja4)
+	exactIPHash := s.HashExactIPForDecision(ip)
+	if exactIPHash != "" && s.payloadCampaign != nil && s.payloadCampaign.RecordIPJA4(exactIPHash, ja4Hash, now) {
+		// Exact IP exhibits >= 6 distinct TLS JA4 clients (corporate NAT / carrier CGNAT / VPN exit):
+		// still revoke clean/regular bookkeeping for this taint, but skip IP-level JA4 campaign escalation.
+		s.ja4Campaign.RecordTaintedWithoutEscalation(ja4Hash, ipHash, now)
+		return
+	}
 	res := s.ja4Campaign.RecordTainted(ja4Hash, ipHash, now)
 	s.applyJA4CampaignDecision(rc, ja4Hash, res, now)
 }

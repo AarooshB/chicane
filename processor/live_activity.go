@@ -44,6 +44,8 @@ type LiveActivityEvent struct {
 	SourceSession   string `json:"source_session,omitempty"`
 	CrossSession    bool   `json:"cross_session,omitempty"`
 	OriginProtected bool   `json:"origin_protected,omitempty"`
+	Stage           int    `json:"stage"`
+	StageLabel      string `json:"stage_label,omitempty"`
 }
 
 // LiveSessionSummary aggregates zero-PII live activity metrics for one hashed caller session.
@@ -51,6 +53,8 @@ type LiveSessionSummary struct {
 	Session         string   `json:"session"`
 	Policy          string   `json:"policy"`
 	ActorClass      string   `json:"actor_class"`
+	Stage           int      `json:"stage"`
+	StageLabel      string   `json:"stage_label"`
 	Requests        int64    `json:"requests"`
 	OriginPass      int64    `json:"origin_pass"`
 	DecoyHits       int64    `json:"decoy_hits"`
@@ -380,6 +384,9 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 
 func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuerSession, originPath string) {
 	ev.Seq = t.seq.Add(1)
+	evStage := killChainStageForLiveEvent(ev)
+	ev.Stage = evStage
+	ev.StageLabel = killChainStageLabel(evStage)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -404,11 +411,17 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 				Session:    ev.Session,
 				Policy:     ev.Policy,
 				ActorClass: ev.ActorClass,
+				Stage:      0,
+				StageLabel: killChainStageLabel(0),
 				FirstSeen:  ev.Timestamp,
 			},
 			firstSeen: now,
 		}
 		t.sessions[sessKey] = rec
+	}
+	if evStage > rec.summary.Stage {
+		rec.summary.Stage = evStage
+		rec.summary.StageLabel = killChainStageLabel(evStage)
 	}
 	if !now.Before(rec.lastSeen) {
 		rec.lastSeen = now
