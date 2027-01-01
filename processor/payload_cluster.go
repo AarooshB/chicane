@@ -283,9 +283,10 @@ func normalizedExploitTemplateDigest(method, rawTarget string, body []byte, netw
 }
 
 func (s *Server) observePayloadCluster(rc *RequestContext) {
-	if s == nil || s.payloadCampaign == nil || rc == nil || rc.IsStatic || rc.KYAVerified || rc.MonitorBypassed {
+	if s == nil || s.payloadCampaign == nil || rc == nil || rc.payloadClusterObserved || rc.IsStatic || rc.KYAVerified || rc.MonitorBypassed {
 		return
 	}
+	rc.payloadClusterObserved = true
 	sourceKey := rc.SessionHash
 	ip := s.clientIPForContext(rc)
 	netScope := rc.ClientASN
@@ -323,6 +324,7 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 	}
 	rc.PayloadClusterID = res.ClusterID
 	rc.PayloadClusterRule = res.Rule
+	rc.PayloadClusterDistinctSources = res.DistinctSources
 }
 
 func ipNetworkScopeKey(ip string) string {

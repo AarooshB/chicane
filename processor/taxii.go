@@ -2,6 +2,7 @@ package processor
 
 import (
 	"cmp"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -104,13 +105,21 @@ func BuildTAXIIObjectsEnvelope(
 		}
 		limit = min(n, taxiiMaxPageLimit)
 	}
-	offset := 0
+	var hasCursor bool
+	var cursorAdded time.Time
+	var cursorID string
+	legacyOffset := 0
 	if rawNext := strings.TrimSpace(q.Get("next")); rawNext != "" {
-		n, err := strconv.Atoi(rawNext)
-		if err != nil || n < 0 {
-			return nil, "", "", http.StatusBadRequest, "next cursor must be a non-negative integer"
+		if decTS, decID, ok := decodeTAXIICursor(rawNext); ok {
+			hasCursor = true
+			cursorAdded = decTS
+			cursorID = decID
+		} else if n, intErr := strconv.Atoi(rawNext); intErr == nil && n >= 0 {
+			// Accept legacy non-negative integer cursors during rolling upgrades.
+			legacyOffset = n
+		} else {
+			return nil, "", "", http.StatusBadRequest, "next cursor is invalid"
 		}
-		offset = n
 	}
 	matchType := strings.TrimSpace(q.Get("match[type]"))
 
@@ -131,21 +140,30 @@ func BuildTAXIIObjectsEnvelope(
 		objType, _ := obj["type"].(string)
 		modStr, _ := obj["modified"].(string)
 		createdStr, _ := obj["created"].(string)
-		tsStr := cmp.Or(modStr, createdStr)
+		// Prefer immutable created timestamp as date_added so repeat hits updating STIX modified
+		// do not move already-paged indicators forward and cause pagination loops.
+		tsStr := cmp.Or(createdStr, modStr)
 		ts, parseErr := time.Parse(time.RFC3339Nano, tsStr)
 		if parseErr != nil {
 			ts = snap.GeneratedAt.UTC()
 		}
+		ts = ts.UTC()
 		if !addedAfter.IsZero() && !ts.After(addedAfter) {
 			continue
+		}
+		if hasCursor {
+			cmpTS := ts.Compare(cursorAdded)
+			if cmpTS < 0 || (cmpTS == 0 && id <= cursorID) {
+				continue
+			}
 		}
 		if matchType != "" && objType != matchType {
 			continue
 		}
 		records = append(records, taxiiObjectRecord{
 			id:      id,
-			added:   ts.UTC(),
-			version: cmp.Or(modStr, createdStr, ts.UTC().Format(stixTimestampLayout)),
+			added:   ts,
+			version: cmp.Or(modStr, createdStr, ts.Format(stixTimestampLayout)),
 			objType: objType,
 			raw:     obj,
 		})
@@ -157,15 +175,17 @@ func BuildTAXIIObjectsEnvelope(
 		return strings.Compare(a.id, b.id)
 	})
 
-	if offset >= len(records) {
+	if legacyOffset >= len(records) {
 		return map[string]any{"more": false}, "", "", http.StatusOK, ""
 	}
-	end := min(offset+limit, len(records))
-	page := records[offset:end]
+	records = records[legacyOffset:]
+	end := min(limit, len(records))
+	page := records[:end]
 	more := end < len(records)
 	env := map[string]any{"more": more}
 	if more {
-		env["next"] = strconv.Itoa(end)
+		lastRec := page[len(page)-1]
+		env["next"] = encodeTAXIICursor(lastRec.added, lastRec.id)
 	}
 	items := make([]any, 0, len(page))
 	for _, rec := range page {
@@ -191,6 +211,30 @@ func BuildTAXIIObjectsEnvelope(
 // TAXIIMediaType returns the TAXII 2.1 Content-Type header value.
 func TAXIIMediaType() string {
 	return taxiiMediaType
+}
+
+func encodeTAXIICursor(added time.Time, id string) string {
+	raw := added.UTC().Format(time.RFC3339Nano) + "|" + id
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeTAXIICursor(cur string) (time.Time, string, bool) {
+	if len(cur) == 0 || len(cur) > 512 {
+		return time.Time{}, "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cur)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	tsPart, idPart, ok := strings.Cut(string(raw), "|")
+	if !ok || idPart == "" {
+		return time.Time{}, "", false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, tsPart)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	return ts.UTC(), idPart, true
 }
 
 // WriteTAXIIError writes a TAXII 2.1 JSON error object.
