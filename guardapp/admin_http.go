@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/guardapp/ui"
 	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/manifold-security/chicane/processor"
 )
@@ -47,11 +48,79 @@ func newHealthMux(ready *atomic.Bool) *http.ServeMux {
 	return mux
 }
 
+type adminServerOptions struct {
+	// AllowUnauthLoopbackActivity permits unauthenticated GET /_extproc/activity ONLY when
+	// EXTPROC_ADMIN_TOKEN is unset AND the bound admin listener address is a loopback IP.
+	// Defaults to false (fail-closed) for serve, forward-auth, proxy, and honeypot.
+	AllowUnauthLoopbackActivity bool
+	// OnAdminBound, when non-nil, is called with the actual bound admin TCP address after
+	// all listeners succeed and before primary serving starts.
+	OnAdminBound func(boundAdminAddr string)
+}
+
+func isLoopbackListenerAddr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil {
+		return false
+	}
+	return tcpAddr.IP.IsLoopback()
+}
+
+func isLoopbackRequestHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	host := h
+	if strings.ContainsRune(h, ':') {
+		if splitHost, _, err := net.SplitHostPort(h); err == nil {
+			host = splitHost
+		} else {
+			host = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func isLoopbackOriginAllowed(r *http.Request) bool {
+	if !isLoopbackRequestHost(r.Host) {
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackRequestHost(u.Host) {
+			return false
+		}
+	}
+	return true
+}
+
 func newAdminAndHealthServers(
 	cfg *config.Config,
 	router *processor.Router,
 	ready *atomic.Bool,
 	logger *slog.Logger,
+) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
+	return newAdminAndHealthServersWithOptions(cfg, router, ready, logger, adminServerOptions{})
+}
+
+func newAdminAndHealthServersWithOptions(
+	cfg *config.Config,
+	router *processor.Router,
+	ready *atomic.Bool,
+	logger *slog.Logger,
+	adminOpts adminServerOptions,
 ) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
 	adminToken, err := secretfile.Read("EXTPROC_ADMIN_TOKEN")
 	if err != nil {
@@ -120,6 +189,29 @@ func newAdminAndHealthServers(
 		}
 		return true
 	}
+	allowUnauthLoopbackActivity := adminOpts.AllowUnauthLoopbackActivity && adminToken == "" && isLoopbackListenerAddr(adminLis.Addr())
+	uiHandler := ui.Handler()
+	mux.Handle("GET /ui", uiHandler)
+	mux.Handle("GET /ui/", uiHandler)
+	mux.HandleFunc("GET /_extproc/activity", func(w http.ResponseWriter, r *http.Request) {
+		loopbackBypass := allowUnauthLoopbackActivity && isLoopbackOriginAllowed(r)
+		if !loopbackBypass && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
+			return
+		}
+		payload, err := json.Marshal(router.LiveActivitySnapshot())
+		if err != nil {
+			logger.Error("marshal extproc activity failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(payload); err != nil {
+			logger.Warn("write extproc activity response failed", "err", err)
+		}
+	})
 	mux.HandleFunc("GET /_extproc/canaries", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAdmin(w, r, "canary_inventory_disabled", "/_extproc/canaries") {
 			return
@@ -589,12 +681,27 @@ func runWithAdmin(
 	serve func() error,
 	shutdown func(),
 ) error {
+	return runWithAdminOptions(cfg, router, primaryLis, logger, adminServerOptions{}, serve, shutdown)
+}
+
+func runWithAdminOptions(
+	cfg *config.Config,
+	router *processor.Router,
+	primaryLis net.Listener,
+	logger *slog.Logger,
+	adminOpts adminServerOptions,
+	serve func() error,
+	shutdown func(),
+) error {
 	var ready atomic.Bool
 	ready.Store(true)
 
-	adminLis, adminSrv, healthLis, healthSrvHTTP, err := newAdminAndHealthServers(cfg, router, &ready, logger)
+	adminLis, adminSrv, healthLis, healthSrvHTTP, err := newAdminAndHealthServersWithOptions(cfg, router, &ready, logger, adminOpts)
 	if err != nil {
 		return errors.Join(err, primaryLis.Close())
+	}
+	if adminOpts.OnAdminBound != nil {
+		adminOpts.OnAdminBound(adminLis.Addr().String())
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

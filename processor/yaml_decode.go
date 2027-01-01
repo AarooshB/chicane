@@ -219,6 +219,7 @@ var (
 	allowedDecoyVHostKeys = map[string]struct{}{
 		"enabled":               {},
 		"site_name":             {},
+		"wildcard_suffix":       {},
 		"robots_disallow_all":   {},
 		"robots_disallow_paths": {},
 		"robots_lure_comments":  {},
@@ -949,6 +950,15 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 						if string(bytes.TrimSpace(el)) == "null" {
 							return fmt.Errorf("site policy decoy_vhost.%s[%d] must be a string, not null", k, i)
 						}
+					}
+				}
+				if k == "wildcard_suffix" {
+					var ws string
+					if decErr := json.Unmarshal(v, &ws); decErr != nil {
+						return fmt.Errorf("decode site policy decoy_vhost.wildcard_suffix: %w", decErr)
+					}
+					if strings.TrimSpace(ws) == "" {
+						return errors.New("site policy decoy_vhost.wildcard_suffix must be a non-empty DNS domain name (omit to disable)")
 					}
 				}
 				if k == "taint_ttl_seconds" {

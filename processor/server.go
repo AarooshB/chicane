@@ -140,11 +140,25 @@ func ParseMode(raw string) (Mode, error) {
 	}
 }
 
+// SecretOptions customizes runtime secret loading in ApplyEnvSecretsWithOptions.
+type SecretOptions struct {
+	// AllowEphemeralSecrets permits generating an ephemeral CSPRNG EXTPROC_HASH_SALT even in
+	// active modes such as shadow. Intended strictly for local single-node evaluation (e.g.
+	// `chicane demo`, `chicane honeypot`, or explicit `chicane proxy --ephemeral-secrets`).
+	// Shared edge secrets such as EXTPROC_CDN_ATTESTATION_SECRET always remain explicit.
+	AllowEphemeralSecrets bool
+}
+
 // ApplyEnvSecrets loads runtime cryptographic secrets from ExternalSecret/env vars
 // (EXTPROC_HASH_SALT, optional JSON map EXTPROC_KYA_KEYS, and optional policy-scoped map
 // EXTPROC_KYA_POLICY_KEYS) so signing secrets are never committed to policy files or images.
 // All application crypto is symmetric HMAC-SHA256 + CSPRNG (zero elliptic-curve crypto).
 func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
+	return ApplyEnvSecretsWithOptions(p, mode, logger, SecretOptions{})
+}
+
+// ApplyEnvSecretsWithOptions loads runtime cryptographic secrets with explicit SecretOptions.
+func ApplyEnvSecretsWithOptions(p *PolicySubset, mode Mode, logger *slog.Logger, opts SecretOptions) error {
 	salt, err := secretfile.Read("EXTPROC_HASH_SALT")
 	if err != nil {
 		return err
@@ -154,13 +168,18 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 		p.Session.hashSaltEphemeral = false
 	}
 	if p.Session.HashSalt == "" {
-		if mode != ModeObserve {
+		if mode != ModeObserve && !opts.AllowEphemeralSecrets {
 			return fmt.Errorf("EXTPROC_HASH_SALT or EXTPROC_HASH_SALT_FILE is required in %s mode", mode)
 		}
-		p.Session.HashSalt = rand.Text()
+		// rand.Text() returns 26 base32 chars (~130 bits); join two calls so active modes satisfy minActiveSaltLen (32).
+		p.Session.HashSalt = rand.Text() + rand.Text()
 		p.Session.hashSaltEphemeral = true
 		if logger != nil {
-			logger.Warn("EXTPROC_HASH_SALT unset in observe mode; generated ephemeral per-pod salt")
+			if mode == ModeObserve {
+				logger.Warn("EXTPROC_HASH_SALT unset in observe mode; generated ephemeral per-pod salt")
+			} else {
+				logger.Warn("EXTPROC_HASH_SALT unset; generated ephemeral single-node salt (set persistent EXTPROC_HASH_SALT in production)", "mode", mode)
+			}
 		}
 	} else if mode != ModeObserve && len(p.Session.HashSalt) < minActiveSaltLen {
 		return fmt.Errorf("EXTPROC_HASH_SALT or EXTPROC_HASH_SALT_FILE must contain at least %d characters in %s mode", minActiveSaltLen, mode)
@@ -680,6 +699,8 @@ type Server struct {
 	ipClassifiers                []IPClassifier
 	routerOwnedIPClassifiers     bool
 	registeredIPCollectors       []prometheus.Collector
+	liveActivity                 *liveActivityTracker
+	reservedNonDecoyHosts        map[string]struct{}
 }
 
 // NewServer constructs a policy-driven Envoy ext_proc gRPC server with composable default stages.
@@ -840,6 +861,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		entityRoutes:                map[routeKey]*entityRouteConfig{},
 		ipClassifiers:               slices.Clone(cfg.IPClassifiers),
 		routerOwnedIPClassifiers:    cfg.routerOwnedIPClassifiers,
+		liveActivity:                newLiveActivityTracker(),
 	}
 	if cfg.PolicyNamespace {
 		s.redisPrefix = "p:" + pol.Name + ":"
